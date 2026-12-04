@@ -22,10 +22,15 @@ function Get-PluginSourceState {
     $sorted = [string[]]@($unique)
     [Array]::Sort($sorted, [StringComparer]::Ordinal)
     # Each file as git stores it: hash-object applies .gitattributes (text=auto), so a working copy that only
-    # switched between CRLF and LF (git stash pop, a checkout) keeps its digest and needs no rebuild.
-    $OutputEncoding = [Text.UTF8Encoding]::new($false) # Windows PowerShell pipes ASCII to programs by default
-    $hashes = @($sorted | & git -C $script:PluginRoot hash-object --stdin-paths)
-    if ($LASTEXITCODE -ne 0 -or $hashes.Count -ne $sorted.Count) { throw 'Cannot hash the build inputs.' }
+    # switched between CRLF and LF (git stash pop, a checkout) keeps its digest and needs no rebuild. Paths go as
+    # arguments, in batches under the command-line limit: piped to stdin, Windows PowerShell may prefix a BOM.
+    $hashes = [Collections.Generic.List[string]]::new()
+    for ($first = 0; $first -lt $sorted.Count; $first += 200) {
+        $batch = $sorted[$first..([Math]::Min($first + 199, $sorted.Count - 1))]
+        $hashes.AddRange([string[]]@(& git -C $script:PluginRoot hash-object -- @batch))
+        if ($LASTEXITCODE -ne 0) { throw 'Cannot hash the build inputs.' }
+    }
+    if ($hashes.Count -ne $sorted.Count) { throw 'Cannot hash the build inputs.' }
     $record = [Text.StringBuilder]::new()
     for ($index = 0; $index -lt $sorted.Count; $index++) {
         [void]$record.Append($sorted[$index]).Append([char]0).Append($hashes[$index]).Append([char]10)
