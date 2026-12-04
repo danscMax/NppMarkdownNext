@@ -398,6 +398,7 @@ async () => {
     const rulesIn = media => [...document.styleSheets].flatMap(sheet => { try { return [...sheet.cssRules]; } catch (error) { return []; } })
         .filter(rule => rule instanceof CSSMediaRule && rule.media.mediaText === media).map(rule => rule.cssText).join('\n');
     expect(rulesIn('screen').includes('reader-table-wide') && !rulesIn('print').includes('reader-table-wide'), 'The pane breakout is screen-only, so a printed table keeps the paper width');
+    expect(/reader-table-overflow > table \{ font-size: 0\.75em/.test(rulesIn('print')) && /td:not\(\[align="right"\]\)\) \{ overflow-wrap: anywhere/.test(rulesIn('print')), 'A too-wide table prints smaller, its text cells wrapping and its numbers whole, so it fits the paper');
     window.__messages.length = 0;
     widthButton.click();
     await settled();

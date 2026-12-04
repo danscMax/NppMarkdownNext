@@ -178,6 +178,11 @@ body.toc-open #editor-fab { right: calc(var(--toc-width, 280px) + 94px); }
     }
     #content .reader-table-wrap > table { width: 100% !important; table-layout: auto !important; }
     #content .reader-table-wrap :is(th, td) { width: auto !important; }
+    /* Paper cannot scroll: a table too wide for the column prints smaller and tighter, and its headers and text cells
+       may break anywhere so it fits the page; right-aligned (numeric) data cells keep their numbers whole. */
+    #content .reader-table-wrap.reader-table-overflow > table { font-size: 0.75em; }
+    #content .reader-table-wrap.reader-table-overflow :is(th, td) { padding: 3px 5px; }
+    #content .reader-table-wrap :is(th, td:not([align="right"])) { overflow-wrap: anywhere; hyphens: auto; }
     #content pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 }
 )TOOLS_CSS";
@@ -842,9 +847,9 @@ function layoutReaderTables(detail) {
 }
 
 // ---- Images ----------------------------------------------------------------------------------------------
-// A relative src ("img/a.png", "./a.png", "sub/../a.png") is served from the document's folder through the
-// host's virtual folder mapping (docBase). Paths that climb above that folder, absolute paths and URLs stay as
-// written: the mapping exposes nothing outside the document's own folder tree.
+// A relative src ("img/a.png", "./a.png", "sub/../a.png") is served from the document's folder by the host
+// (docBase; HtmlExporter::ReadDocumentImage applies these rules again). Paths that climb above that folder, absolute
+// paths and URLs stay as written: nothing outside the document's own folder tree is served.
 function documentRelativeUrl(src, base) {
     if (!base || !src || /^(?:[a-z][a-z0-9+.-]*:|\/\/|\/|\\|#)/i.test(src)) return null;
     var path = src.replace(/\\/g, '/').split(/[?#]/)[0], parts = [];
