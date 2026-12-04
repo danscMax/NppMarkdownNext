@@ -362,12 +362,31 @@ void TestHtmlExporter() {
         DWORD written = 0;
         assert(file != INVALID_HANDLE_VALUE && WriteFile(file, "PNGDATA", 7, &written, nullptr) && written == 7);
         CloseHandle(file);
-        const std::string body = std::string("<p><img src=\"") + kDocumentHostUrlUtf8 + "%D0%B4%D0%BE%D1%82%20a.png\" alt=\"x\">"
-            "<img src=\"" + kDocumentHostUrlUtf8 + "..%2Fsecret.png\"><img src=\"" + kDocumentHostUrlUtf8 + "missing.png\"></p>";
+        const std::string token = HtmlExporter::DocumentFolderToken(folder) + "/", host = kDocumentHostUrlUtf8 + token;
+        const std::string body = std::string("<p><img src=\"") + host + "%D0%B4%D0%BE%D1%82%20a.png\" alt=\"x\">"
+            "<img src=\"" + host + "..%2Fsecret.png\"><img src=\"" + host + "missing.png\"></p>";
         const std::string embedded = HtmlExporter::EmbedDocumentImages(body, folder);
         assert(embedded.find("src=\"data:image/png;base64,UE5HREFUQQ==\"") != std::string::npos);
         assert(embedded.find("src=\"../secret.png\"") != std::string::npos && embedded.find("src=\"missing.png\"") != std::string::npos);
+        // a kept path keeps '#' encoded, so it names the file rather than a fragment
+        assert(HtmlExporter::EmbedDocumentImages("<img src=\"" + host + "a%23b.png\">", folder).find("src=\"a%23b.png\"") != std::string::npos);
         assert(embedded.find(kDocumentHostUrlUtf8) == std::string::npos);
+        // the same rules for what the reader serves to <img>: a cache-busting query is ignored, nothing outside the
+        // folder, no other file types
+        const auto served = HtmlExporter::ReadDocumentImage(folder, token + "%D0%B4%D0%BE%D1%82%20a.png?retry=1");
+        assert(served && served->bytes == "PNGDATA" && std::string(served->mime) == "image/png");
+        // another folder's URL (a cached picture of the same name) is not served from this folder
+        assert(!HtmlExporter::ReadDocumentImage(folder, "00000000/%D0%B4%D0%BE%D1%82%20a.png"));
+        assert(!HtmlExporter::ReadDocumentImage(folder, token + "..%2Fsecret.png") && !HtmlExporter::ReadDocumentImage(folder, token + "C:%5Cwindows%5Cwin.ini"));
+        assert(!HtmlExporter::ReadDocumentImage(folder, token + "notes.md") && !HtmlExporter::ReadDocumentImage(L"", token + "x.png"));
+        // devices, trailing dots/spaces, streams and NUL are refused by name; "x%00.png" would open the file "x"
+        const std::wstring plain = std::wstring(folder) + L"\\x";
+        HANDLE plainFile = CreateFileW(plain.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, 0, nullptr);
+        assert(plainFile != INVALID_HANDLE_VALUE && WriteFile(plainFile, "TEXT", 4, &written, nullptr));
+        CloseHandle(plainFile);
+        for (const char* bad : {"COM1.png", "img/con.png", "CON%20.png", "LPT%C2%B9.png", "nul", "a.png.", "dir%20/a.png", "a.png%3Ax", "x%00.png", "a//b.png"})
+            assert(!HtmlExporter::ReadDocumentImage(folder, token + bad));
+        DeleteFileW(plain.c_str());
         const std::string page = HtmlExporter::WrapDocument(embedded, "", L"T", PreviewTheme::Light, 0, L"", false);
         assert(page.find("<script") == std::string::npos && page.find("UE5HREFUQQ==") != std::string::npos);
         assert(page.find("<html lang=\"en\"") != std::string::npos);
@@ -378,7 +397,7 @@ void TestHtmlExporter() {
         CloseHandle(secret);
         constexpr DWORD kUnprivilegedLink = 0x2; // SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE, absent from some MinGW headers
         if (CreateSymbolicLinkW(link.c_str(), outside.c_str(), kUnprivilegedLink)) {
-            const std::string linked = HtmlExporter::EmbedDocumentImages(std::string("<img src=\"") + kDocumentHostUrlUtf8 + "link.png\">", folder);
+            const std::string linked = HtmlExporter::EmbedDocumentImages(std::string("<img src=\"") + host + "link.png\">", folder);
             assert(linked.find("U0VDUkVU") == std::string::npos && linked.find("src=\"link.png\"") != std::string::npos);
             DeleteFileW(link.c_str());
         } else std::cout << "  (symbolic links unavailable: link check skipped)" << std::endl;

@@ -2,6 +2,7 @@
 #include <windows.h>
 #include <string>
 #include <vector>
+#include <optional>
 #include "MarkdownParser.h"
 #include "Config.h"
 #include "OperationResult.h"
@@ -43,6 +44,16 @@ public:
     static OperationResult SaveRenderedToFile(const std::wstring& filePath, const std::string& bodyHtmlUtf8, const std::wstring& title, PreviewTheme theme, const std::wstring& beardedVariant = L"");
     static OperationResult CopyRenderedToClipboard(HWND hwndOwner, const std::string& fragmentUtf8, const std::wstring& plainText);
     static std::string EmbedDocumentImages(const std::string& htmlUtf8, const std::wstring& folder);
+    // A picture of the document folder addressed by its URL path below the document host ("img/a%20b.png"; a query
+    // or fragment is ignored). Read only when the path stays inside the folder (no "..", drive, stream or device;
+    // links resolved), the type is an image and it is at most 8 MB. Shared by the reader's <img> requests and the
+    // HTML export.
+    // The URL path starts with the folder's token (DocumentFolderToken): a picture asked for under another folder's
+    // URL (an earlier document, a cached image of the same name) is not served from this one.
+    struct DocumentImage { std::string bytes; const char* mime = nullptr; };
+    static std::optional<DocumentImage> ReadDocumentImage(const std::wstring& folder, const std::string& urlPathUtf8);
+    // 8 hex digits naming a document folder in picture URLs: https://<document host>/<token>/<path>
+    static std::string DocumentFolderToken(const std::wstring& folder);
     static std::string WrapDocument(const std::string& bodyHtmlUtf8, const std::string& tocHtmlUtf8, const std::wstring& title,
                                     PreviewTheme theme, int darkModeOverride, const std::wstring& beardedVariant, bool includeScripts);
 

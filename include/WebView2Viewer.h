@@ -4,11 +4,13 @@
 #include <string>
 #include <functional>
 #include <memory>
+#include <vector>
 #include "OperationResult.h"
 
 struct ICoreWebView2Environment;
 struct ICoreWebView2Controller;
 struct ICoreWebView2;
+struct ICoreWebView2WebResourceRequestedEventArgs;
 struct PluginConfig;
 struct ViewerLifetime { bool active = true; };
 extern bool g_isDllDetaching;
@@ -58,6 +60,7 @@ public:
     void SetBiDi(bool isBiDi);
     void SetDocumentState(const std::wstring& kind, const std::wstring& bufferId, const std::wstring& value);
     void SetDocumentFolder(const std::wstring& folder);
+    struct ImageRequest; // one picture read in flight (WebView2Viewer.cpp)
     void PostNotice(const std::wstring& text);
     void ScrollToAnchor(const std::wstring& fragment);
     bool StartFind(const std::wstring& term);
@@ -91,6 +94,9 @@ private:
     void OnControllerCreated(HRESULT result, ICoreWebView2Controller* controller);
     void OnWebMessageReceived(const std::wstring& message);
     void NotifyInitFailed();
+    void ServeDocumentImage(ICoreWebView2WebResourceRequestedEventArgs* args);
+    void FinishDocumentImage(LPARAM id);
+    static LRESULT CALLBACK ImageWindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam);
 
     HWND m_hParent = nullptr;
     bool m_isInitialized = false;
@@ -120,7 +126,10 @@ private:
     } m_pendingRender;
     ULONGLONG m_renderSequence = 0;
     std::wstring m_renderedBufferId;
-    std::wstring m_documentFolder; // folder mapped to the virtual document host, empty when none
+    std::wstring m_documentFolder; // folder of the shown document, served under the document host; empty when none
+    bool m_imagesServed = false;   // the picture handler is registered: only then does the reader get a docBase
+    HWND m_imageWindow = nullptr;  // message-only window: worker threads hand finished picture reads back here
+    std::vector<std::shared_ptr<ImageRequest>> m_imageRequests; // requests whose read is still running
 
     CheckboxCallback m_checkboxCallback;
     JumpToLineCallback m_jumpToLineCallback;

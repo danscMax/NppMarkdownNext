@@ -4,6 +4,7 @@
 #include "../include/LinkPolicy.h"
 #include "../include/ReaderText.h"
 #include "../include/Config.h"
+#include "../include/HtmlExporter.h"
 #include "KelkBundle.inc"
 #include "ReaderThemes.inc"
 #include <initguid.h>
@@ -11,6 +12,9 @@
 #include <shlwapi.h>
 #include <shellapi.h>
 #include <sstream>
+#include <atomic>
+#include <algorithm>
+#include <optional>
 #include <utility>
 #include <limits>
 #include <array>
@@ -73,64 +77,7 @@ bool ParseCheckboxRequest(const std::wstring& value, CheckboxRequest& request) {
     return true;
 }
 
-// The WEBVIEW2_* overrides Microsoft documents for the loader (WEBVIEW2_USER_DATA_FOLDER replaces the folder,
-// WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS adds switches), applied here because the WebView2 158 loader no longer
-// applies them itself (probed 2026-12: neither variable reached the browser). The native smoke test opens its
-// isolated folder and CDP port through them.
-std::wstring EnvironmentOverride(const wchar_t* name) {
-    std::wstring value(GetEnvironmentVariableW(name, nullptr, 0), L'\0'); // the size includes the terminator
-    if (value.empty()) return value;
-    value.resize(GetEnvironmentVariableW(name, value.data(), static_cast<DWORD>(value.size())));
-    return value;
-}
-
-// Only AdditionalBrowserArguments is set; the rest keep the loader's defaults. Fixed after construction, so no
-// method allocates anything but the returned copies (nothing may throw across the COM boundary).
-class BrowserArgumentsOptions : public ICoreWebView2EnvironmentOptions {
-    LONG m_ref = 1;
-    const std::wstring m_arguments;
-    static HRESULT Copy(const wchar_t* value, LPWSTR* out) {
-        if (!out) return E_POINTER;
-        const size_t size = wcslen(value) + 1;
-        *out = static_cast<LPWSTR>(CoTaskMemAlloc(size * sizeof(wchar_t)));
-        if (!*out) return E_OUTOFMEMORY;
-        wmemcpy(*out, value, size);
-        return S_OK;
-    }
-public:
-    // CORE_WEBVIEW_TARGET_PRODUCT_VERSION of the WebView2 SDK that build.ps1 pins (its header needs WRL, so the
-    // value is copied here; build.ps1 checks that the two still match).
-    static constexpr const wchar_t* kTargetBrowserVersion = L"152.0.4191.47";
-    explicit BrowserArgumentsOptions(std::wstring arguments) : m_arguments(std::move(arguments)) {}
-    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppvObject) override {
-        if (!ppvObject) return E_POINTER;
-        if (riid == IID_IUnknown || riid == IID_ICoreWebView2EnvironmentOptions) {
-            *ppvObject = static_cast<ICoreWebView2EnvironmentOptions*>(this);
-            AddRef();
-            return S_OK;
-        }
-        *ppvObject = nullptr;
-        return E_NOINTERFACE;
-    }
-    ULONG STDMETHODCALLTYPE AddRef() override { return InterlockedIncrement(&m_ref); }
-    ULONG STDMETHODCALLTYPE Release() override {
-        ULONG ref = InterlockedDecrement(&m_ref);
-        if (ref == 0) delete this;
-        return ref;
-    }
-    HRESULT STDMETHODCALLTYPE get_AdditionalBrowserArguments(LPWSTR* value) override { return Copy(m_arguments.c_str(), value); }
-    HRESULT STDMETHODCALLTYPE put_AdditionalBrowserArguments(LPCWSTR) override { return E_NOTIMPL; }
-    HRESULT STDMETHODCALLTYPE get_Language(LPWSTR* value) override { return Copy(L"", value); }
-    HRESULT STDMETHODCALLTYPE put_Language(LPCWSTR) override { return E_NOTIMPL; }
-    HRESULT STDMETHODCALLTYPE get_TargetCompatibleBrowserVersion(LPWSTR* value) override { return Copy(kTargetBrowserVersion, value); }
-    HRESULT STDMETHODCALLTYPE put_TargetCompatibleBrowserVersion(LPCWSTR) override { return E_NOTIMPL; }
-    HRESULT STDMETHODCALLTYPE get_AllowSingleSignOnUsingOSPrimaryAccount(BOOL* allow) override {
-        if (!allow) return E_POINTER;
-        *allow = FALSE;
-        return S_OK;
-    }
-    HRESULT STDMETHODCALLTYPE put_AllowSingleSignOnUsingOSPrimaryAccount(BOOL) override { return E_NOTIMPL; }
-};
+template <class T> void ReleaseCom(T*& pointer) { if (pointer) { pointer->Release(); pointer = nullptr; } }
 
 class EnvironmentCompletedHandler : public ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler {
     LONG m_ref = 1;
@@ -318,6 +265,24 @@ public:
     HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2*, ICoreWebView2NavigationCompletedEventArgs* args) override { return m_func(args); }
 };
 
+class WebResourceRequestedHandler : public ICoreWebView2WebResourceRequestedEventHandler {
+    LONG m_ref = 1;
+    std::function<HRESULT(ICoreWebView2WebResourceRequestedEventArgs*)> m_func;
+public:
+    explicit WebResourceRequestedHandler(std::function<HRESULT(ICoreWebView2WebResourceRequestedEventArgs*)> func) : m_func(std::move(func)) {}
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** object) override {
+        if (!object) return E_POINTER;
+        *object = nullptr;
+        if (riid != IID_IUnknown && riid != IID_ICoreWebView2WebResourceRequestedEventHandler) return E_NOINTERFACE;
+        *object = static_cast<ICoreWebView2WebResourceRequestedEventHandler*>(this);
+        AddRef();
+        return S_OK;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return InterlockedIncrement(&m_ref); }
+    ULONG STDMETHODCALLTYPE Release() override { ULONG ref = InterlockedDecrement(&m_ref); if (!ref) delete this; return ref; }
+    HRESULT STDMETHODCALLTYPE Invoke(ICoreWebView2*, ICoreWebView2WebResourceRequestedEventArgs* args) override { return m_func(args); }
+};
+
 std::wstring EscapeJsonString(const std::wstring& wide) {
     if (wide.empty()) return L"";
     std::wstringstream ss;
@@ -370,6 +335,37 @@ std::wstring GetModuleDir() {
 
 WebView2Viewer::WebView2Viewer() = default;
 
+// One picture request: the file is read on a thread-pool worker (a slow disk or share must not stall Notepad++), and
+// the response is made back on the UI thread, which owns every WebView2 object.
+struct WebView2Viewer::ImageRequest {
+    ICoreWebView2WebResourceRequestedEventArgs* args = nullptr;
+    ICoreWebView2Deferral* deferral = nullptr;
+    HWND window = nullptr;
+    LPARAM id = 0;                 // unique for the process: the posted message names the request by it
+    std::wstring folder;
+    std::string urlPath;
+    std::optional<HtmlExporter::DocumentImage> image; // written by the worker before it sets ready
+    std::atomic<bool> ready{false};
+};
+
+namespace {
+constexpr const wchar_t* kPictureWindowClass = L"NppMarkdownNextPictureReads";
+std::atomic<LPARAM> g_nextPictureId{1};
+
+// A message no other window in Notepad++ knows, so a post that reaches a recycled window handle does nothing there.
+UINT PictureReadMessage() {
+    static const UINT message = RegisterWindowMessageW(L"NppMarkdownNextPictureRead");
+    return message;
+}
+
+HMODULE PluginModule() {
+    HMODULE module = nullptr;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                       reinterpret_cast<LPCWSTR>(&PictureReadMessage), &module);
+    return module;
+}
+}
+
 WebView2Viewer::~WebView2Viewer() {
     if (m_lifetime) m_lifetime->active = false;
     if (!g_isDllDetaching) Close();
@@ -388,7 +384,19 @@ void WebView2Viewer::Close() {
     m_lifetime.reset();
     m_pendingRender = {};
     m_renderedBufferId.clear();
-    m_documentFolder.clear(); // the mapping belongs to the closed webview
+    m_documentFolder.clear(); // a new viewer gets it with its first render
+    m_imagesServed = false;
+    for (const auto& job : m_imageRequests) { // reads still running: their requests end with the closed webview
+        if (job->deferral) job->deferral->Complete();
+        ReleaseCom(job->deferral);
+        ReleaseCom(job->args);
+    }
+    m_imageRequests.clear();
+    if (m_imageWindow) {
+        DestroyWindow(m_imageWindow);
+        m_imageWindow = nullptr;
+        UnregisterClassW(kPictureWindowClass, PluginModule()); // its procedure must not outlive the plugin DLL
+    }
     ++m_renderSequence;
     if (m_pWebView) {
         m_pWebView->Release();
@@ -449,15 +457,11 @@ bool WebView2Viewer::Initialize(HWND hParentWnd, const std::wstring& userDataDir
         GetTempPathW(MAX_PATH, tempPath);
         targetUserData = std::wstring(tempPath) + L"NppMarkdownNext_WebView2";
     }
-    if (const std::wstring folder = EnvironmentOverride(L"WEBVIEW2_USER_DATA_FOLDER"); !folder.empty()) targetUserData = folder;
     CreateDirectoryW(targetUserData.c_str(), nullptr);
 
     auto* envHandler = new EnvironmentCompletedHandler(MakeEnvironmentCallback());
-    const std::wstring arguments = EnvironmentOverride(L"WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS");
-    BrowserArgumentsOptions* options = arguments.empty() ? nullptr : new BrowserArgumentsOptions(arguments);
 
-    HRESULT hr = pfnCreate(nullptr, targetUserData.c_str(), options, envHandler);
-    if (options) options->Release();
+    HRESULT hr = pfnCreate(nullptr, targetUserData.c_str(), nullptr, envHandler);
     envHandler->Release();
     if (FAILED(hr)) {
         NppLog("WebView2 Initialize: CreateEnvironment hr=0x%08X", (unsigned)hr);
@@ -679,6 +683,30 @@ void WebView2Viewer::OnControllerCreated(HRESULT result, ICoreWebView2Controller
             return;
         }
 
+        // Pictures of the document folder: the reader asks the document host for them and ServeDocumentImage answers
+        // from the folder of the shown document. Registered before the first navigation, it holds for every later
+        // folder (a virtual host mapping set after the page had loaded never reached that page).
+        if (!m_imageWindow) {
+            WNDCLASSW windowClass = {};
+            windowClass.lpfnWndProc = ImageWindowProc;
+            windowClass.hInstance = PluginModule();
+            windowClass.lpszClassName = kPictureWindowClass;
+            RegisterClassW(&windowClass); // a second viewer finds it registered
+            m_imageWindow = CreateWindowExW(0, kPictureWindowClass, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, windowClass.hInstance, nullptr);
+            if (m_imageWindow) SetWindowLongPtrW(m_imageWindow, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(this));
+        }
+        EventRegistrationToken resourceToken;
+        auto* resourceHandler = new WebResourceRequestedHandler([this, lifetime = m_lifetime](ICoreWebView2WebResourceRequestedEventArgs* args) {
+            if (lifetime->active) ServeDocumentImage(args);
+            return S_OK;
+        });
+        HRESULT resourceHr = m_pWebView->add_WebResourceRequested(resourceHandler, &resourceToken);
+        resourceHandler->Release();
+        const std::wstring documentFilter = std::wstring(L"https://") + kDocumentHost + L"/*";
+        if (SUCCEEDED(resourceHr)) resourceHr = m_pWebView->AddWebResourceRequestedFilter(documentFilter.c_str(), COREWEBVIEW2_WEB_RESOURCE_CONTEXT_IMAGE);
+        m_imagesServed = SUCCEEDED(resourceHr) && m_imageWindow;
+        if (!m_imagesServed) NppLog("Document pictures unavailable: hr=0x%08X", static_cast<unsigned>(resourceHr));
+
         m_isInitialized = true;
         SetZoom(m_zoom);
 
@@ -767,7 +795,6 @@ public:
     }
 };
 
-template <class T> void ReleaseCom(T*& pointer) { if (pointer) { pointer->Release(); pointer = nullptr; } }
 
 }
 
@@ -811,17 +838,102 @@ bool WebView2Viewer::ShowPrintDialog() {
     return shown;
 }
 
-// Relative images resolve against the document's folder through a virtual host (NavigateToString pages
-// have no base URL). Only that folder tree is reachable, read-only, without CORS.
-void WebView2Viewer::SetDocumentFolder(const std::wstring& folder) {
-    if (folder == m_documentFolder) return;
-    ICoreWebView2_3* webView = nullptr;
-    if (!m_pWebView || FAILED(m_pWebView->QueryInterface(IID_ICoreWebView2_3, reinterpret_cast<void**>(&webView)))) return;
-    if (!m_documentFolder.empty()) webView->ClearVirtualHostNameToFolderMapping(kDocumentHost);
-    m_documentFolder.clear();
-    if (!folder.empty() && SUCCEEDED(webView->SetVirtualHostNameToFolderMapping(kDocumentHost, folder.c_str(), COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_DENY_CORS)))
-        m_documentFolder = folder;
-    ReleaseCom(webView);
+// Relative images resolve against the document's folder (NavigateToString pages have no base URL): the reader asks
+// the document host for them, and ServeDocumentImage reads them from this folder with the export's path rules.
+void WebView2Viewer::SetDocumentFolder(const std::wstring& folder) { m_documentFolder = folder; }
+
+
+namespace {
+struct PictureWork {
+    std::shared_ptr<WebView2Viewer::ImageRequest> request;
+    HMODULE module = nullptr; // a reference on the plugin DLL, released when the callback has returned
+};
+
+void CALLBACK ReadPictureOnWorker(PTP_CALLBACK_INSTANCE instance, void* context) {
+    std::unique_ptr<PictureWork> work(static_cast<PictureWork*>(context));
+    if (work->module) FreeLibraryWhenCallbackReturns(instance, work->module); // Notepad++ may unload the plugin meanwhile
+    WebView2Viewer::ImageRequest& request = *work->request;
+    try { request.image = HtmlExporter::ReadDocumentImage(request.folder, request.urlPath); } catch (...) { request.image.reset(); }
+    request.ready.store(true, std::memory_order_release);
+    // only the id travels; a full message queue gets a few more tries before the request waits for the viewer's end
+    for (int attempt = 0; attempt < 40 && !PostMessageW(request.window, PictureReadMessage(), 0, request.id); ++attempt) Sleep(50);
+}
+
+// 200 with the picture, or a quick 404 (a missing picture must not become a lookup of the made-up host name).
+void RespondWithPicture(ICoreWebView2Environment* environment, ICoreWebView2WebResourceRequestedEventArgs* args,
+                        const std::optional<HtmlExporter::DocumentImage>& image) {
+    IStream* stream = image ? SHCreateMemStream(reinterpret_cast<const BYTE*>(image->bytes.data()), static_cast<UINT>(image->bytes.size())) : nullptr;
+    const bool found = image && stream;
+    const std::wstring headers = found ? L"Content-Type: " + BiDiEngine::Utf8ToWide(image->mime) + L"\r\nX-Content-Type-Options: nosniff" : L"";
+    ICoreWebView2WebResourceResponse* response = nullptr;
+    if (environment && SUCCEEDED(environment->CreateWebResourceResponse(stream, found ? 200 : 404, found ? L"OK" : L"Not Found", headers.c_str(), &response)))
+        args->put_Response(response);
+    ReleaseCom(response);
+    ReleaseCom(stream);
+}
+}
+
+// Everything that can allocate happens before the deferral is taken; from then on every path answers the request,
+// completes the deferral and releases it exactly once (in FinishDocumentImage, or in Close for reads still running).
+void WebView2Viewer::ServeDocumentImage(ICoreWebView2WebResourceRequestedEventArgs* args) {
+    const std::optional<HtmlExporter::DocumentImage> none;
+    try {
+        const std::wstring prefix = std::wstring(L"https://") + kDocumentHost + L"/";
+        ICoreWebView2WebResourceRequest* request = nullptr;
+        LPWSTR uri = nullptr;
+        std::string urlPath;
+        if (SUCCEEDED(args->get_Request(&request)) && request && SUCCEEDED(request->get_Uri(&uri)) && uri) {
+            const std::wstring address(uri);
+            if (address.size() > prefix.size() &&
+                CompareStringOrdinal(address.c_str(), static_cast<int>(prefix.size()), prefix.c_str(), static_cast<int>(prefix.size()), TRUE) == CSTR_EQUAL)
+                urlPath = BiDiEngine::WideToUtf8(address.substr(prefix.size()));
+        }
+        if (uri) CoTaskMemFree(uri);
+        ReleaseCom(request);
+        if (urlPath.empty() || m_documentFolder.empty() || !m_imageWindow) { RespondWithPicture(m_pEnvironment, args, none); return; }
+        auto job = std::make_shared<ImageRequest>();
+        job->id = g_nextPictureId++;
+        job->window = m_imageWindow;
+        job->folder = m_documentFolder;
+        job->urlPath = std::move(urlPath);
+        auto work = std::make_unique<PictureWork>();
+        work->request = job;
+        m_imageRequests.reserve(m_imageRequests.size() + 1);
+        if (FAILED(args->GetDeferral(&job->deferral)) || !job->deferral) { RespondWithPicture(m_pEnvironment, args, none); return; }
+        job->args = args;
+        args->AddRef();
+        m_imageRequests.push_back(job); // capacity reserved above: cannot throw
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(&ReadPictureOnWorker), &work->module);
+        if (TrySubmitThreadpoolCallback(ReadPictureOnWorker, work.get(), nullptr)) {
+            work.release(); // the callback owns it now
+        } else {
+            if (work->module) FreeLibrary(work->module);
+            job->ready = true; // no pool: answer "not found" at once rather than read on the UI thread
+            FinishDocumentImage(job->id);
+        }
+    } catch (...) {
+        RespondWithPicture(m_pEnvironment, args, none); // nothing was taken yet: never let an exception into WebView2
+    }
+}
+
+void WebView2Viewer::FinishDocumentImage(LPARAM id) {
+    auto it = std::find_if(m_imageRequests.begin(), m_imageRequests.end(), [id](const auto& open) { return open->id == id; });
+    if (it == m_imageRequests.end()) return; // the viewer was closed meanwhile, or another viewer's request
+    const std::shared_ptr<ImageRequest> job = std::move(*it);
+    m_imageRequests.erase(it);
+    const std::optional<HtmlExporter::DocumentImage> none;
+    try { RespondWithPicture(m_pEnvironment, job->args, job->ready.load(std::memory_order_acquire) ? job->image : none); } catch (...) {}
+    job->deferral->Complete();
+    ReleaseCom(job->deferral);
+    ReleaseCom(job->args);
+}
+
+LRESULT CALLBACK WebView2Viewer::ImageWindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam) {
+    if (message == PictureReadMessage()) {
+        if (auto* viewer = reinterpret_cast<WebView2Viewer*>(GetWindowLongPtrW(window, GWLP_USERDATA))) viewer->FinishDocumentImage(lParam);
+        return 0;
+    }
+    return DefWindowProcW(window, message, wParam, lParam);
 }
 
 void WebView2Viewer::SetDocumentState(const std::wstring& kind, const std::wstring& bufferId, const std::wstring& value) {
@@ -927,7 +1039,8 @@ bool WebView2Viewer::UpdateMarkdown(const std::string& markdownUtf8, const std::
          << L",\"bufferId\":\"" << EscapeJsonString(bufferId) << L"\""
          << L",\"lang\":\"" << BiDiEngine::Utf8ToWide(BiDiEngine::DocumentLanguage(markdownUtf8)) << L"\""
          << L",\"renderRevision\":\"" << sequence << L"\""
-         << L",\"docBase\":\"" << (m_documentFolder.empty() ? L"" : std::wstring(L"https://") + kDocumentHost + L"/") << L"\""
+         << L",\"docBase\":\"" << (m_documentFolder.empty() || !m_imagesServed ? L""
+             : std::wstring(L"https://") + kDocumentHost + L"/" + BiDiEngine::Utf8ToWide(HtmlExporter::DocumentFolderToken(m_documentFolder)) + L"/") << L"\""
          << L"}";
 
     bool posted = PostJson(json.str());

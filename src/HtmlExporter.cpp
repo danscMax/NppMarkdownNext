@@ -8,6 +8,9 @@
 #include <fstream>
 #include <cctype>
 #include <cwctype>
+#include <cstdint>
+#include <memory>
+#include <cstring>
 #include <sstream>
 #include <algorithm>
 #include <array>
@@ -553,45 +556,122 @@ std::wstring FinalPath(HANDLE handle) {
 }
 }
 
+namespace {
+// The reader's per-segment rules (ReaderTools.inc documentRelativeUrl), repeated here because raw HTML in a document
+// can name any path below the document host: no NUL, drive, stream or wildcard; no empty segment; no trailing dot or
+// space (Windows drops them, so ".." and ". ." would climb); no device name, also before an extension or a space
+// (CON, PRN, AUX, NUL, CONIN$, CONOUT$, COM0-9, LPT0-9, the superscript digits included).
+bool IsSafeDocumentPath(const std::wstring& path) {
+    if (path.empty() || path.front() == L'\\' || path.find(L'\0') != std::wstring::npos ||
+        path.find_first_of(L":*?\"<>|") != std::wstring::npos) return false;
+    for (size_t begin = 0; begin <= path.size();) {
+        const size_t end = (std::min)(path.find(L'\\', begin), path.size());
+        const std::wstring segment = path.substr(begin, end - begin);
+        if (segment.empty() || segment.back() == L'.' || segment.back() == L' ') return false;
+        std::wstring stem = segment.substr(0, segment.find(L'.'));
+        while (!stem.empty() && stem.back() == L' ') stem.pop_back();
+        for (auto& c : stem) c = static_cast<wchar_t>(towlower(c));
+        if (stem == L"con" || stem == L"prn" || stem == L"aux" || stem == L"nul" || stem == L"conin$" || stem == L"conout$") return false;
+        if (stem.size() == 4 && (stem.compare(0, 3, L"com") == 0 || stem.compare(0, 3, L"lpt") == 0) &&
+            (iswdigit(stem[3]) || stem[3] == L'\u00B9' || stem[3] == L'\u00B2' || stem[3] == L'\u00B3')) return false;
+        begin = end + 1;
+    }
+    return true;
+}
+
+// Every component below the folder must be a plain directory or file. A link or junction is refused before anything
+// follows it: opening one could reach another folder, or make Windows contact a network share.
+bool NoLinksBelow(const std::wstring& folder, const std::wstring& path) {
+    for (size_t end = path.find(L'\\');; end = path.find(L'\\', end + 1)) {
+        const std::wstring component = folder + L"\\" + path.substr(0, end == std::wstring::npos ? path.size() : end);
+        const DWORD attributes = GetFileAttributesW(component.c_str());
+        if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_REPARSE_POINT)) return false;
+        if (end == std::wstring::npos) return true;
+    }
+}
+
+// The folder's real path with exactly one trailing separator ("\\?\C:\" for a drive root).
+std::wstring FolderRoot(const std::wstring& folder) {
+    HANDLE directory = CreateFileW(folder.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                   nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (directory == INVALID_HANDLE_VALUE) return L"";
+    std::wstring root = FinalPath(directory);
+    CloseHandle(directory);
+    if (!root.empty() && root.back() != L'\\') root += L'\\';
+    return root;
+}
+
+const char* MimeOfName(const std::wstring& name) {
+    const size_t dot = name.find_last_of(L'.'), slash = name.find_last_of(L'\\');
+    return dot == std::wstring::npos || (slash != std::wstring::npos && dot < slash) ? nullptr : ImageMimeType(name.substr(dot));
+}
+}
+
+std::string HtmlExporter::DocumentFolderToken(const std::wstring& folder) {
+    std::uint32_t hash = 2166136261u; // FNV-1a over the lower-cased path
+    for (wchar_t unit : folder) {
+        unit = static_cast<wchar_t>(towlower(unit == L'/' ? L'\\' : unit));
+        hash = (hash ^ (unit & 0xff)) * 16777619u;
+        hash = (hash ^ ((unit >> 8) & 0xff)) * 16777619u;
+    }
+    char token[9] = {};
+    snprintf(token, sizeof(token), "%08x", hash);
+    return token;
+}
+
+std::optional<HtmlExporter::DocumentImage> HtmlExporter::ReadDocumentImage(const std::wstring& folder, const std::string& urlPathUtf8) {
+    if (folder.empty()) return std::nullopt;
+    const std::string token = DocumentFolderToken(folder) + "/";
+    if (urlPathUtf8.compare(0, token.size(), token) != 0) return std::nullopt;
+    const std::string relative = urlPathUtf8.substr(token.size());
+    std::wstring path = BiDiEngine::Utf8ToWide(DecodeAttributeUrl(relative.substr(0, relative.find_first_of("?#"))));
+    std::replace(path.begin(), path.end(), L'/', L'\\');
+    const char* mime = IsSafeDocumentPath(path) ? MimeOfName(path) : nullptr;
+    if (!mime || !NoLinksBelow(folder, path)) return std::nullopt;
+    // the last component is opened as itself, not followed, in case it became a link after the walk above
+    HANDLE handle = CreateFileW((folder + L"\\" + path).c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) return std::nullopt;
+    struct HandleCloser { void operator()(void* open) const { CloseHandle(open); } };
+    const std::unique_ptr<void, HandleCloser> owner(handle); // closed on every path, an exception included
+    BY_HANDLE_FILE_INFORMATION information = {};
+    if (!GetFileInformationByHandle(handle, &information) || (information.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) return std::nullopt;
+    std::optional<DocumentImage> image;
+    const std::wstring root = FolderRoot(folder), real = FinalPath(handle);
+    // inside the folder (both paths come normalized from the file system, so the case must match too), and the
+    // real name is an image of the same type (a short 8.3 alias can show another extension)
+    const bool inside = root.size() > 1 && real.size() > root.size() &&
+                        CompareStringOrdinal(real.c_str(), static_cast<int>(root.size()), root.c_str(), static_cast<int>(root.size()), FALSE) == CSTR_EQUAL;
+    LARGE_INTEGER size = {};
+    const char* realMime = MimeOfName(real);
+    if (inside && GetFileType(handle) == FILE_TYPE_DISK && realMime && strcmp(realMime, mime) == 0 &&
+        GetFileSizeEx(handle, &size) && size.QuadPart > 0 && size.QuadPart <= 8 * 1024 * 1024) {
+        DocumentImage read{std::string(static_cast<size_t>(size.QuadPart), '\0'), mime};
+        DWORD got = 0;
+        if (ReadFile(handle, read.bytes.data(), static_cast<DWORD>(read.bytes.size()), &got, nullptr) && got == read.bytes.size()) image = std::move(read);
+    }
+    return image;
+}
+
 std::string HtmlExporter::EmbedDocumentImages(const std::string& htmlUtf8, const std::wstring& folder) {
-    std::wstring root; // the document folder's real path + '\\', resolved on the first picture
     const std::string marker = std::string("src=\"") + kDocumentHostUrlUtf8;
+    const std::string token = folder.empty() ? std::string() : DocumentFolderToken(folder) + "/";
     std::string out;
     size_t position = 0;
     for (size_t at; (at = htmlUtf8.find(marker, position)) != std::string::npos;) {
         const size_t start = at + marker.size(), end = htmlUtf8.find('"', start);
         if (end == std::string::npos) break;
         out.append(htmlUtf8, position, at - position);
-        const std::string relative = DecodeAttributeUrl(htmlUtf8.substr(start, end - start));
-        std::wstring path = BiDiEngine::Utf8ToWide(relative);
-        std::replace(path.begin(), path.end(), L'/', L'\\');
-        std::string replacement = EscapeHtmlUtf8(relative);
-        const bool safe = !folder.empty() && !path.empty() && path.find(L"..") == std::wstring::npos &&
-                          path.find_first_of(L":*?\"<>|") == std::wstring::npos && path.front() != L'\\';
-        const size_t dot = path.find_last_of(L'.'), slash = path.find_last_of(L'\\');
-        const std::wstring extension = dot == std::wstring::npos || (slash != std::wstring::npos && dot < slash) ? L"" : path.substr(dot);
-        const char* mime = safe ? ImageMimeType(extension) : nullptr;
-        if (mime) {
-            const std::wstring file = folder + L"\\" + path;
-            HANDLE handle = CreateFileW(file.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-            LARGE_INTEGER size = {};
-            if (handle != INVALID_HANDLE_VALUE && root.empty()) {
-                HANDLE directory = CreateFileW(folder.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                                               nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
-                if (directory != INVALID_HANDLE_VALUE) { root = FinalPath(directory) + L"\\"; CloseHandle(directory); }
-            }
-            // a link inside the folder may point anywhere: its target must still be inside before it is shared
-            const std::wstring real = handle != INVALID_HANDLE_VALUE ? FinalPath(handle) : std::wstring();
-            const bool inside = root.size() > 1 && real.size() > root.size() &&
-                                CompareStringOrdinal(real.c_str(), static_cast<int>(root.size()), root.c_str(), static_cast<int>(root.size()), TRUE) == CSTR_EQUAL;
-            if (inside && GetFileSizeEx(handle, &size) && size.QuadPart > 0 && size.QuadPart <= 8 * 1024 * 1024) {
-                std::string bytes(static_cast<size_t>(size.QuadPart), '\0');
-                DWORD read = 0;
-                if (ReadFile(handle, bytes.data(), static_cast<DWORD>(bytes.size()), &read, nullptr) && read == bytes.size())
-                    replacement = std::string("data:") + mime + ";base64," + BiDiEngine::Base64Encode(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size());
-            }
-            if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle);
-        }
+        const std::string encoded = htmlUtf8.substr(start, end - start);
+        // a picture that cannot be embedded keeps its path relative to the document
+        const bool ours = !token.empty() && encoded.compare(0, token.size(), token) == 0;
+        // readable, but '%', '#' and '?' stay encoded so the kept path still names the file and not a fragment
+        std::string readable;
+        for (char c : DecodeAttributeUrl(ours ? encoded.substr(token.size()) : encoded))
+            readable += c == '%' ? std::string("%25") : c == '#' ? std::string("%23") : c == '?' ? std::string("%3F") : std::string(1, c);
+        std::string replacement = EscapeHtmlUtf8(readable);
+        if (const auto image = ReadDocumentImage(folder, encoded))
+            replacement = std::string("data:") + image->mime + ";base64," + BiDiEngine::Base64Encode(reinterpret_cast<const uint8_t*>(image->bytes.data()), image->bytes.size());
         out += "src=\"" + replacement + "\"";
         position = end + 1;
     }
