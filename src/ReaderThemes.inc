@@ -360,7 +360,7 @@ inline constexpr const char* s_readerSettingsHtml = R"SETTINGS_HTML(
 
 )SETTINGS_HTML";
 inline constexpr const char* s_readerThemeScript = R"THEME_JS(
-window._syncEnabled = true; window._bidiEnabled = true; window._autoShowPanel = true;
+window._syncEnabled = true; window._bidiEnabled = true; window._autoShowPanel = true; window._wideTables = false;
 window._zoomPercent = 100; window._darkMode = -1; var nativeDark = false;
 window._language = 'en'; window._languageSetting = 'auto';
 // The plugin's own text (themes/reader-strings.json) in the language the host chose; English is the fallback.
@@ -650,6 +650,7 @@ function refreshThemePopover() {
         html += themePopRow(rt('set.textSize', window._fontSizePx + 'px'), "openThemeView('fontSize')", false, true);
         html += themePopRow(rt('set.lineHeight', window._lineHeightPercent + '%'), "openThemeView('lineHeight')", false, true);
         html += themePopRow(rt('set.readingWidth', presetLabel('readingWidth', window._maxWidthPx)), "openReadingWidth('typography')", false, true);
+        html += themePopRow(rt('set.wideTables'), 'toggleWideTablesFromMenu(); refreshThemePopover();', !!window._wideTables, false);
     } else if (['fontSize', 'lineHeight', 'readingWidth'].includes(_themePopView)) {
         var presets = readingPresets(_themePopView);
         var field = _themePopView === 'fontSize' ? '_fontSizePx' : (_themePopView === 'lineHeight' ? '_lineHeightPercent' : '_maxWidthPx');
@@ -784,6 +785,16 @@ function toggleAutoShowFromMenu() {
     showToast(rt(window._autoShowPanel ? 'toast.autoShowOn' : 'toast.autoShowOff'));
 }
 
+// The default for tables wider than the text column; a table switched with its own button or menu keeps its choice.
+function toggleWideTablesFromMenu() {
+    window._wideTables = !window._wideTables;
+    if (typeof markOverflowingTables === 'function') markOverflowingTables();
+    if (window.chrome && window.chrome.webview) {
+        window.chrome.webview.postMessage('wideTables:' + window._wideTables);
+    }
+    showToast(rt(window._wideTables ? 'toast.wideTablesOn' : 'toast.wideTablesOff'));
+}
+
 function updateHideEditorUi() {
     var hidden = !!window._hideEditor;
     document.body.classList.toggle('editor-hidden', hidden);
@@ -792,7 +803,6 @@ function updateHideEditorUi() {
         var label = rt(hidden ? 'ui.showEditorButton' : 'ui.hideEditorButton');
         btn.title = label;
         btn.setAttribute('aria-label', label);
-        btn.setAttribute('aria-pressed', hidden ? 'true' : 'false');
     }
 }
 
@@ -1013,6 +1023,7 @@ function applyReaderSettings(data) {
     window._zoomPercent = data.zoomPercent;
     window._autoShowPanel = !!data.autoShow;
     window._hideEditor = !!data.hideEditor;
+    window._wideTables = !!data.wideTables;
     if (LANGUAGE_NAMES[data.language]) window._language = data.language;
     window._languageSetting = LANGUAGE_NAMES[data.languageSetting] ? data.languageSetting : 'auto';
     document.documentElement.dataset.uiLanguage = document.documentElement.lang = window._language;
@@ -1022,6 +1033,7 @@ function applyReaderSettings(data) {
     if (readingPresets('lineHeight').includes(data.lineHeightPercent)) window._lineHeightPercent = data.lineHeightPercent;
     if (readingPresets('readingWidth').includes(data.maxWidthPx)) window._maxWidthPx = data.maxWidthPx;
     applyContentTypography();
+    if (typeof markOverflowingTables === 'function') markOverflowingTables(); // wide-table default and button language
     document.body.classList.toggle('toc-open', !!data.outline);
     var drawer = document.getElementById('toc-drawer');
     if (drawer) { drawer.classList.toggle('open', !!data.outline); drawer.inert = !data.outline; }
@@ -1049,6 +1061,8 @@ if (window.chrome && window.chrome.webview) {
             showOperationResult(data);
         } else if (data.type === 'documentState' && data.kind === 'tableWidths') {
             receiveTableWidths(String(data.bufferId || ''), String(data.value || ''));
+        } else if (data.type === 'documentState' && data.kind === 'tableLayout') {
+            receiveTableLayout(String(data.bufferId || ''), String(data.value || ''));
         }
     });
 }

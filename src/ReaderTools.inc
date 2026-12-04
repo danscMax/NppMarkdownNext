@@ -22,9 +22,49 @@ inline constexpr const char* s_readerToolsCss = R"TOOLS_CSS(
 /* Long unbroken inline code or URLs in table cells wrap instead of crushing sibling prose columns. */
 #content .reader-table-wrap :is(th, td) :is(code, a) { overflow-wrap: anywhere; word-break: break-word; }
 #content .reader-table-wrap > table.reader-cols-fixed :is(th, td) { overflow-wrap: anywhere; overflow: hidden; }
-/* still too wide: cap the height so the horizontal scrollbar stays on screen instead of below a long table */
-#content .reader-table-wrap.reader-table-overflow { max-height: calc(100vh - 48px); overflow: auto; }
-#content .reader-table-overflow thead th { position: sticky; top: 0; z-index: 1; }
+/* A top-level table that cannot shrink to the reading column (min-content too wide) either scrolls sideways inside
+   the column or, in wide mode (setting or the table's own button), grows into the free pane width, centered on the
+   column; then only a table wider than the whole pane scrolls. No height cap or sticky header: a nested vertical
+   scroller broke page scrolling and left WebView2 painting a stale grey background. Screen only: paper has its own
+   width rules below, and these are more specific than they are. */
+@media screen {
+    #content > .reader-table-wrap.reader-table-overflow.reader-table-wide { width: 100cqw; max-width: none; margin-inline-start: calc((100% - 100cqw) / 2); }
+    #content > .reader-table-wrap.reader-table-overflow.reader-table-wide > table { margin-inline: auto; }
+    /* it scrolls anyway, so short cells keep one line instead of tall wrapped rows; a cell with a whole paragraph
+       still wraps once the table reaches 2.5 text columns (dragged widths are the user's and stay as set) */
+    #content > .reader-table-wrap.reader-table-overflow:not(.reader-table-wide) > table:not(.reader-cols-fixed) { width: max-content; max-width: 250%; }
+}
+/* A table that scrolls sideways fades out at the edge that hides columns (scroll-driven, so it tracks the scroll
+   position without script); the bottom strip stays opaque for the scrollbar. Older runtimes simply show no fade. */
+@property --reader-fade-start { syntax: '<length>'; inherits: false; initial-value: 0px; }
+@property --reader-fade-end { syntax: '<length>'; inherits: false; initial-value: 0px; }
+@keyframes reader-fade-start { from { --reader-fade-start: 0px; } to { --reader-fade-start: 32px; } }
+@keyframes reader-fade-end { from { --reader-fade-end: 32px; } to { --reader-fade-end: 0px; } }
+@supports (animation-timeline: scroll()) {
+    @media screen {
+        #content .reader-table-wrap.reader-table-scroller {
+            --reader-fade-side: to right;
+            mask-image: linear-gradient(#000, #000),
+                linear-gradient(var(--reader-fade-side), transparent, #000 var(--reader-fade-start), #000 calc(100% - var(--reader-fade-end)), transparent);
+            mask-size: 100% 8px, 100% 100%; /* the strip = the reader's 8px scrollbar (::-webkit-scrollbar in the bundle) */
+            mask-position: bottom, 0 0;
+            mask-repeat: no-repeat;
+            animation: reader-fade-start linear both, reader-fade-end linear both;
+            animation-timeline: scroll(self inline);
+            animation-range: 0px 48px, calc(100% - 48px) 100%;
+        }
+        #content .reader-table-wrap.reader-table-scroller:dir(rtl) { --reader-fade-side: to left; }
+    }
+}
+/* inset: the fade's mask clips anything painted outside the wrap's border box */
+#content .reader-table-wrap.reader-table-scroller:focus-visible { outline: 2px solid var(--link-color); outline-offset: -2px; }
+.reader-table-width {
+    display: flex; align-items: center; gap: 5px; width: fit-content; margin-block: 1em -0.6em; margin-inline: auto 0; padding: 2px 8px;
+    border: 1px solid var(--border-color); border-radius: 6px; background: var(--toolbar-bg); color: var(--text-secondary);
+    font: 12px var(--font-ui); cursor: pointer;
+}
+.reader-table-width[hidden] { display: none; }
+.reader-table-width:hover, .reader-table-width:focus-visible { color: var(--link-color); border-color: var(--link-color); }
 .reader-col-grip { position: absolute; top: 0; bottom: 0; inset-inline-end: 0; width: 7px; cursor: col-resize; touch-action: none; }
 .reader-col-grip:hover, .reader-col-grip.active { background: var(--link-color); opacity: 0.45; }
 body.reader-col-resizing { cursor: col-resize; user-select: none; }
@@ -130,7 +170,7 @@ body.toc-open #editor-fab { right: calc(var(--toc-width, 280px) + 94px); }
 .reader-remote-image:hover { color: var(--link-color); border-color: var(--link-color); }
 
 @media print {
-    #toc-fab, #editor-fab, #reader-menu, #reader-back, .reader-copy-code, .reader-col-grip, .reader-remote-image, .reader-table-filter { display: none !important; }
+    #toc-fab, #editor-fab, #reader-menu, #reader-back, .reader-copy-code, .reader-col-grip, .reader-remote-image, .reader-table-filter, .reader-table-width { display: none !important; }
     /* paper has no scrollbars: tables print whole, at page width, and the outline drawer's space is not reserved */
     body.toc-open #reader-wrap { padding-right: 20px; }
     #content .reader-table-wrap, #content .reader-table-wrap.reader-table-overflow {
@@ -138,13 +178,12 @@ body.toc-open #editor-fab { right: calc(var(--toc-width, 280px) + 94px); }
     }
     #content .reader-table-wrap > table { width: 100% !important; table-layout: auto !important; }
     #content .reader-table-wrap :is(th, td) { width: auto !important; }
-    #content .reader-table-overflow thead th { position: static; }
     #content pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 }
 )TOOLS_CSS";
 
 inline constexpr const char* s_readerToolsHtml = R"TOOLS_HTML(
-<button id="editor-fab" title="Hide editor (Ctrl+Shift+E)" aria-label="Hide editor (Ctrl+Shift+E)" aria-pressed="false" onclick="toggleHideEditorFromMenu()">
+<button id="editor-fab" title="Hide editor (Ctrl+Shift+E)" aria-label="Hide editor (Ctrl+Shift+E)" onclick="toggleHideEditorFromMenu()">
   <svg viewBox="0 0 24 24" width="16" height="16" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2"/><line x1="14" y1="4" x2="14" y2="20"/></svg>
 </button>
 <button id="toc-fab" title="Outline" aria-label="Outline" data-i18n-title="ui.outlineButton" data-i18n-aria="ui.outlineButton" aria-controls="toc-drawer" onclick="toggleTocFromMenu()">
@@ -212,7 +251,7 @@ function codeText(pre) {
 // A copy of rendered content without what the reader adds on screen: grips, buttons, filters, table wrappers,
 // widths set by dragging, source-line attributes. Remote images get their address back (the reader only held
 // it aside). Shared by Copy table, Copy section and the HTML export.
-var READER_DECORATIONS = '.reader-col-grip, .reader-copy-code, .reader-remote-image, .reader-image-missing, .reader-table-filter, .reader-legacy-anchor';
+var READER_DECORATIONS = '.reader-col-grip, .reader-copy-code, .reader-remote-image, .reader-image-missing, .reader-table-filter, .reader-table-width, .reader-legacy-anchor';
 var READER_ATTRIBUTES = ['data-line', 'data-source-unmapped', 'data-task-key', 'data-highlighted', 'data-local-path'];
 // Copies are built in a document without a window: pictures there never load, so copying or exporting fetches
 // nothing the reader has not shown. Links keep only what a shared file may (LinkPolicy.h IsSafeLinkScheme):
@@ -415,6 +454,10 @@ function readerMenuItems(target) {
         {label: rt('menu.selectAll'), key: 'Ctrl+A', run: function() { var range = document.createRange(); range.selectNodeContents(document.getElementById('content')); var s = window.getSelection(); s.removeAllRanges(); s.addRange(range); }},
         table ? 'separator' : null,
         table ? {label: rt('ui.filterRows'), run: function() { openTableFilter(table); }} : null,
+        tableWidthSwitchable(table) ? {label: rt(tableIsWide(table.readerKey) ? 'menu.tableFitText' : 'menu.tableFullWidth'),
+            run: function() { setTableWide(table.readerKey, !tableIsWide(table.readerKey)); }} : null,
+        tableWidthSwitchable(table) && readerTableWide.has(table.readerKey) ? {label: rt('menu.tableFollowSetting'),
+            run: function() { setTableWide(table.readerKey, null); }} : null,
         table && readerColumnWidths.has(table.readerKey) ? {label: rt('menu.resetWidths'), run: function() { resetColumnWidths(table.readerKey); }} : null,
         anyWidths ? {label: rt('menu.resetAllWidths'), run: function() { resetColumnWidths(bufferId + '|'); }} : null,
         'separator',
@@ -482,11 +525,117 @@ var readerColumnWidths = new Map();
 // Scroll offsets inside overflowing tables, same keys; kept for the session so an edit does not reset them.
 var readerTableScroll = new Map();
 var readerTableObserver = typeof ResizeObserver === 'function' ? new ResizeObserver(markOverflowingTables) : null;
+// Tables the user switched with their button or menu, same keys -> wide (true) or fit (false). The native host
+// persists them per file (tableLayout messages both ways). An explicit choice outlives changes of the setting
+// (window._wideTables); "As in settings" in the table menu hands the table back to it.
+var readerTableWide = new Map();
+var TABLE_WIDTH_ICONS = {
+    wide: '<svg viewBox="0 0 24 24" width="13" height="13" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M7 8l-4 4 4 4M17 8l4 4-4 4M3 12h18"/></svg>',
+    fit: '<svg viewBox="0 0 24 24" width="13" height="13" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 8l4 4-4 4M21 8l-4 4 4 4M7 12h10"/></svg>'
+};
 
+function tableIsWide(key) { return readerTableWide.has(key) ? readerTableWide.get(key) : !!window._wideTables; }
+// The width switch is offered only where it changes something: a top-level table (the breakout is for those)
+// wider than the column, with free pane width beside the column.
+function tableWidthSwitchable(table) {
+    var button = table && table.parentElement && table.parentElement.readerWidthButton;
+    return !!button && !button.hidden;
+}
+// wide: true / false = the user's choice for this table, null = follow the setting again
+function setTableWide(key, wide) {
+    readerTableWide.delete(key); // re-insert: the most recently switched table goes last
+    if (wide !== null) readerTableWide.set(key, wide);
+    markOverflowingTables();
+    persistTableLayout(key);
+}
 function markOverflowingTables() {
-    document.querySelectorAll('#content .reader-table-wrap').forEach(function(wrap) {
-        wrap.classList.toggle('reader-table-overflow', wrap.scrollWidth > wrap.clientWidth + 1);
+    var content = document.getElementById('content'), pane = document.getElementById('reader-wrap');
+    if (!content) return;
+    // Compare a top-level table with the reading column, not with its wrap: a broken-out wrap is wider, and testing
+    // the wrap would drop the class again and flip the layout back and forth. Nested tables (lists, quotes) never
+    // break out, so they are compared with their own wrap.
+    var column = content.clientWidth;
+    var paneStyle = pane && getComputedStyle(pane);
+    var paneWidth = pane ? pane.clientWidth - parseFloat(paneStyle.paddingLeft) - parseFloat(paneStyle.paddingRight) : column;
+    var wraps = Array.from(document.querySelectorAll('#content .reader-table-wrap'));
+    // Two layouts in all, whatever the number of tables: every table is measured in its plain in-column layout (an
+    // overflowing table's own rules widen it), all reads in one batch, so a table that fits after the column grows
+    // drops the class again; then, after every write, one pass puts scroll offsets back and reads what scrolls.
+    var scrolls = wraps.map(function(wrap) { return wrap.scrollLeft; }); // the plain layout would clamp them
+    wraps.forEach(function(wrap) { wrap.classList.remove('reader-table-overflow'); });
+    var limits = wraps.map(function(wrap) { return wrap.parentElement === content ? column : wrap.clientWidth; });
+    var tableWidths = wraps.map(function(wrap) { var table = wrap.querySelector('table'); return table ? table.offsetWidth : 0; });
+    wraps.forEach(function(wrap, index) {
+        var table = wrap.querySelector('table'), key = table && table.readerKey;
+        var overflow = tableWidths[index] > limits[index] + 1, wide = !!key && tableIsWide(key);
+        wrap.classList.toggle('reader-table-overflow', overflow);
+        wrap.classList.toggle('reader-table-wide', wide);
+        var button = wrap.readerWidthButton;
+        if (!button) return;
+        button.hidden = !overflow || wrap.parentElement !== content || paneWidth <= column + 1;
+        if (button.readerWide !== wide || button.dataset.lang !== window._language) {
+            button.readerWide = wide; button.dataset.lang = window._language;
+            // the label names the action (what a press does), so it carries no pressed state
+            button.innerHTML = TABLE_WIDTH_ICONS[wide ? 'fit' : 'wide'];
+            button.append(rt(wide ? 'ui.tableFitText' : 'ui.tableFullWidth'));
+            button.title = rt(wide ? 'ui.tableFitTextTitle' : 'ui.tableFullWidthTitle');
+        }
     });
+    wraps.forEach(function(wrap, index) { if (wrap.scrollLeft !== scrolls[index]) wrap.scrollLeft = scrolls[index]; });
+    // A table that really scrolls sideways (a wide one may fit the pane) is one keyboard stop, so arrow keys can pan
+    // it (its grips take the arrows), and gets the edge fades. This class, unlike reader-table-overflow, is never
+    // dropped while measuring: the fades' scroll-driven animations would restart and blink on every re-measure.
+    var scrollable = wraps.map(function(wrap) { return wrap.scrollWidth > wrap.clientWidth + 1; });
+    wraps.forEach(function(wrap, index) {
+        if (wrap.classList.contains('reader-table-scroller') !== scrollable[index]) {
+            wrap.classList.toggle('reader-table-scroller', scrollable[index]);
+            if (scrollable[index]) { wrap.tabIndex = 0; wrap.setAttribute('role', 'region'); }
+            else { wrap.removeAttribute('tabindex'); wrap.removeAttribute('role'); wrap.removeAttribute('aria-label'); }
+        }
+        if (scrollable[index] && wrap.getAttribute('aria-label') !== rt('ui.tableScrollRegion')) wrap.setAttribute('aria-label', rt('ui.tableScrollRegion'));
+    });
+}
+// Wire format (validated natively): "fp:1;fp:0" with fp = 8 hex digits, 1 = whole pane, 0 = text column.
+function persistTableLayout(key) {
+    var bufferId = key.slice(0, key.indexOf('|'));
+    if (!/^\d+$/.test(bufferId)) return;
+    var entries = [];
+    readerTableWide.forEach(function(wide, k) {
+        if (k.indexOf(bufferId + '|') === 0) entries.push(k.slice(bufferId.length + 1) + ':' + (wide ? 1 : 0));
+    });
+    postToHost('tableLayout:' + bufferId + ':' + entries.slice(-150).join(';')); // newest kept within the host's limit
+}
+// The host has nothing for a document whose state the reader holds when that state could not be stored yet (an
+// untitled tab gets its first file name): the reader's copy is the newer one, so it goes back to the host.
+function keptForNewFile(map, bufferId, value, persist) {
+    if (value) return false;
+    var own = Array.from(map.keys()).filter(function(k) { return k.indexOf(bufferId + '|') === 0; });
+    if (!own.length) return false;
+    persist(own[own.length - 1]);
+    return true;
+}
+function receiveTableLayout(bufferId, value) {
+    if (!/^\d+$/.test(bufferId) || !/^[0-9a-f:;]*$/.test(value)) return;
+    if (keptForNewFile(readerTableWide, bufferId, value, persistTableLayout)) return;
+    Array.from(readerTableWide.keys()).forEach(function(k) { if (k.indexOf(bufferId + '|') === 0) readerTableWide.delete(k); });
+    value.split(';').forEach(function(entry) {
+        var match = /^([0-9a-f]{8}):([01])$/.exec(entry);
+        if (match) readerTableWide.set(bufferId + '|' + match[1], match[2] === '1');
+    });
+    markOverflowingTables();
+}
+function ensureTableWidthButton(wrap, table, key) {
+    if (wrap.readerWidthButton && wrap.readerWidthButton.isConnected) return;
+    var button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'reader-table-width';
+    button.hidden = true;
+    button.addEventListener('click', function() { setTableWide(table.readerKey, !tableIsWide(table.readerKey)); });
+    button.addEventListener('dblclick', function(event) { event.stopPropagation(); });
+    wrap.readerWidthButton = button;
+    // above the row filter bar when one is open, so the filter stays right on top of its table
+    var bar = wrap.previousElementSibling && wrap.previousElementSibling.classList.contains('reader-table-filter') ? wrap.previousElementSibling : wrap;
+    bar.before(button);
 }
 function applyColumnWidths(table, widths) {
     var cells = Array.from(table.rows[0].cells);
@@ -633,6 +782,7 @@ function persistTableWidths(key) {
 }
 function receiveTableWidths(bufferId, value) {
     if (!/^\d+$/.test(bufferId) || !/^[0-9a-f:,;]*$/.test(value)) return;
+    if (keptForNewFile(readerColumnWidths, bufferId, value, persistTableWidths)) return;
     Array.from(readerColumnWidths.keys()).forEach(function(k) { if (k.indexOf(bufferId + '|') === 0) readerColumnWidths.delete(k); });
     value.split(';').forEach(function(entry) {
         var match = /^([0-9a-f]{8}):(\d{1,4}(?:,\d{1,4})*)$/.exec(entry);
@@ -662,6 +812,7 @@ function layoutReaderTables(detail) {
             }, {passive: true});
         }
         table.readerKey = key;
+        ensureTableWidthButton(wrap, table, key);
         cells.forEach(function(cell, column) {
             if (cell.querySelector(':scope > .reader-col-grip')) return;
             var grip = document.createElement('span');

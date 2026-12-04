@@ -1,11 +1,13 @@
 async () => {
     if (!Array.isArray(window.__messages)) throw new Error('Run against the local mock-host reader fixture');
-    const checks = [];
+    // A failed check is recorded and the suite goes on, so one failure does not hide the rest; the runner reads
+    // window.__uiFailures even when a later step throws.
+    const checks = [], failures = window.__uiFailures = [];
     function expect(condition, description) {
-        if (!condition) throw new Error(description);
-        checks.push(description);
+        (condition ? checks : failures).push(description);
     }
-    function finishAnimations() { document.getAnimations().forEach(animation => animation.finish()); }
+    // time-based animations only: scroll-driven ones (table edge fades) follow the scroll position, not the clock
+    function finishAnimations() { document.getAnimations().filter(animation => animation.timeline === document.timeline).forEach(animation => animation.finish()); }
     function row(label) {
         const element = [...document.querySelectorAll('#theme-pop-list .theme-pop-item')]
             .find(item => item.textContent.trim().startsWith(label));
@@ -160,12 +162,12 @@ async () => {
     const editorFab = document.getElementById('editor-fab');
     window.__messages.length = 0;
     editorFab.click();
-    expect(document.body.classList.contains('editor-hidden') && editorFab.getAttribute('aria-pressed') === 'true' && window.__messages.includes('toggleHideEditor'), 'Editor FAB enables Hide editor mode and notifies the host');
+    expect(document.body.classList.contains('editor-hidden') && editorFab.getAttribute('aria-label').startsWith('Show editor') && window.__messages.includes('toggleHideEditor'), 'Editor FAB enables Hide editor mode and notifies the host');
     expect(editorFab.title === window.READER_STRINGS.en['ui.showEditorButton'], 'Editor FAB tooltip switches to Show editor when active');
     settings();
     expect(row('Hide editor').getAttribute('aria-pressed') === 'true', 'Settings reflects Hide editor state');
     row('Hide editor').click();
-    expect(!document.body.classList.contains('editor-hidden') && editorFab.getAttribute('aria-pressed') === 'false', 'Settings Hide editor row restores editor visibility');
+    expect(!document.body.classList.contains('editor-hidden') && editorFab.getAttribute('aria-label').startsWith('Hide editor'), 'Settings Hide editor row restores editor visibility');
     closeThemePopover();
     setReaderWarning('reader-operation-warning', 'Test warning');
     const warning = document.getElementById('reader-operation-warning');
@@ -287,11 +289,17 @@ async () => {
     expect(scrollRoot().scrollTop === 0, 'Switching to another document lands on its caret at once (no scroll animation from the old offset)');
     await render(longDoc, '42', 200);
     const centred = scrollRoot().scrollTop;
-    await new Promise(resolve => setTimeout(resolve, 700));
+    // wait for the smooth scroll to the caret to finish (a loaded machine stretches it past any fixed delay):
+    // the offset has moved (or a second has passed without movement) and then held still for five frames
+    for (let frame = 0, still = 0, last = scrollRoot().scrollTop; frame < 600 && !(still >= 5 && (last > centred || frame > 60)); frame++) {
+        await new Promise(requestAnimationFrame);
+        const now = scrollRoot().scrollTop;
+        still = now === last ? still + 1 : 0; last = now;
+    }
     const afterMove = scrollRoot().scrollTop;
     scrollTo(afterMove - 120);
     await render(longDoc + '\n\nTyped', '42', 200);
-    expect(afterMove > centred - 1 && Math.abs(scrollRoot().scrollTop - (afterMove - 120)) < 30, 'A render with an unchanged caret line keeps the reader where it is (no re-centring)');
+    expect(afterMove > centred - 1 && Math.abs(scrollRoot().scrollTop - (afterMove - 120)) < 30, 'A render with an unchanged caret line keeps the reader where it is (no re-centring) ' + JSON.stringify([centred, afterMove, scrollRoot().scrollTop]));
 
     settings();
     const darkRow = row('Dark mode:');
@@ -361,6 +369,100 @@ async () => {
     expect(wideTable680.width <= 681 && Math.abs(wideTable680.left - document.getElementById('content').getBoundingClientRect().left) < 2, 'Tables shrink together with text when Reading width switches to 680px');
     setTypographyFromMenu('readingWidth', 860);
     await settled();
+    // A numeric table whose narrowest layout is wider than the column: by default it stays in the column and
+    // scrolls sideways; its button (or the Typography setting) lets it break out into the pane, centered. Never a
+    // nested vertical scroller with a sticky header.
+    const numCols = 8;
+    const wideMarkdown = 'Intro\n\n|' + Array.from({length: numCols}, (_, i) => ' Measure' + i + 'Long |').join('') + '\n|' + '---:|'.repeat(numCols) + '\n' +
+        Array.from({length: 40}, (_, r) => '|' + Array.from({length: numCols}, () => ' 100.00' + r + ' |').join('')).join('\n') + '\n';
+    await render(wideMarkdown, '40');
+    await settled();
+    const breakWrap = document.querySelector('#content > .reader-table-wrap'), widthButton = breakWrap.readerWidthButton;
+    const column40 = document.getElementById('content').getBoundingClientRect();
+    const fitRect = breakWrap.getBoundingClientRect();
+    expect(breakWrap.classList.contains('reader-table-overflow') && !breakWrap.classList.contains('reader-table-wide') && Math.abs(fitRect.width - column40.width) < 2 && breakWrap.scrollWidth > breakWrap.clientWidth + 1, 'By default a too-wide table stays in the text column and scrolls sideways');
+    const firstRow = breakWrap.querySelector('tbody tr').getBoundingClientRect().height, headRow = breakWrap.querySelector('thead tr').getBoundingClientRect().height;
+    expect(firstRow < headRow * 1.5, 'A table that scrolls sideways keeps one-line rows instead of also wrapping its cells');
+    breakWrap.scrollLeft = 90; markOverflowingTables();
+    expect(breakWrap.scrollLeft === 90, 'Re-measuring tables keeps their sideways scroll position');
+    breakWrap.scrollLeft = 0;
+    await settled(); // scroll-driven fades take their values from the next frame's scroll offset
+    expect(widthButton && !widthButton.hidden && widthButton.textContent.trim() === 'Full width' && !widthButton.hasAttribute('aria-pressed') && widthButton.title.includes('Shift+wheel'), 'A too-wide table offers a Full width button that names its action and the sideways scroll');
+    expect(breakWrap.tabIndex === 0 && breakWrap.getAttribute('role') === 'region' && breakWrap.getAttribute('aria-label') === 'Wide table, scrolls sideways' && !content.querySelector('.reader-table-wrap:not(.reader-table-scroller)[tabindex]'), 'A table that scrolls sideways is one keyboard stop with a short name; tables that fit are not');
+    const fade = name => getComputedStyle(breakWrap).getPropertyValue(name).trim();
+    expect(fade('--reader-fade-start') === '0px' && fade('--reader-fade-end') === '32px', 'At the start only the edge hiding columns fades ' + JSON.stringify([fade('--reader-fade-start'), fade('--reader-fade-end')]));
+    breakWrap.scrollLeft = breakWrap.scrollWidth;
+    await settled();
+    expect(fade('--reader-fade-start') === '32px' && fade('--reader-fade-end') === '0px', 'At the end the fade moves to the start edge ' + JSON.stringify([fade('--reader-fade-start'), fade('--reader-fade-end')]));
+    breakWrap.scrollLeft = 0;
+    const rulesIn = media => [...document.styleSheets].flatMap(sheet => { try { return [...sheet.cssRules]; } catch (error) { return []; } })
+        .filter(rule => rule instanceof CSSMediaRule && rule.media.mediaText === media).map(rule => rule.cssText).join('\n');
+    expect(rulesIn('screen').includes('reader-table-wide') && !rulesIn('print').includes('reader-table-wide'), 'The pane breakout is screen-only, so a printed table keeps the paper width');
+    window.__messages.length = 0;
+    widthButton.click();
+    await settled();
+    const breakTable = breakWrap.querySelector('table').getBoundingClientRect();
+    const fp40 = breakWrap.querySelector('table').readerKey.split('|')[1];
+    expect(breakWrap.classList.contains('reader-table-wide') && breakTable.width > column40.width + 1 && widthButton.textContent.trim() === 'Fit to text', 'The button breaks the table out of the reading column');
+    expect(window.__messages.at(-1) === 'tableLayout:40:' + fp40 + ':1', 'The table\'s choice goes to the host to keep with the file');
+    expect(breakWrap.classList.contains('reader-table-scroller') === (breakWrap.scrollWidth > breakWrap.clientWidth + 1) && breakWrap.hasAttribute('tabindex') === breakWrap.classList.contains('reader-table-scroller'), 'A broken-out table is a keyboard stop with fades only while it still scrolls');
+    expect(Math.abs((breakTable.left + breakTable.right) / 2 - (column40.left + column40.right) / 2) < 2 && breakTable.right <= window.innerWidth, 'A broken-out table is centered on the column and fits the pane ' + JSON.stringify([breakTable.left, breakTable.right, column40.left, column40.right, window.innerWidth, breakWrap.getBoundingClientRect().left, breakWrap.getBoundingClientRect().width]));
+    expect(getComputedStyle(breakWrap).maxHeight === 'none' && breakWrap.scrollHeight <= breakWrap.clientHeight + 1 && getComputedStyle(breakWrap.querySelector('th')).position !== 'sticky', 'A wide table scrolls with the page: no inner vertical scroller, no sticky header');
+    expect(!tableClipboard(breakWrap.querySelector('table')).html.includes('Full width') && !tableClipboard(breakWrap.querySelector('table')).html.includes('Fit to text'), 'Copied tables leave the width button out');
+    await render(wideMarkdown + '\nMore\n', '40');
+    await settled();
+    expect(document.querySelector('#content > .reader-table-wrap').classList.contains('reader-table-wide') && document.querySelectorAll('#content .reader-table-width').length === 1, 'A table keeps its width choice across edits, with one button');
+    const topWrap = () => document.querySelector('#content > .reader-table-wrap');
+    topWrap().querySelector('td').dispatchEvent(new MouseEvent('contextmenu', {bubbles: true, cancelable: true, clientX: 40, clientY: 40}));
+    expect(menuLabels().includes('Table: fit to text') && !menuLabels().includes('Table: full width'), 'The table menu offers the other width');
+    const menuItem = label => [...menu.querySelectorAll('.reader-menu-item')].find(item => item.textContent.startsWith(label));
+    const tableMenu = () => topWrap().querySelector('td').dispatchEvent(new MouseEvent('contextmenu', {bubbles: true, cancelable: true, clientX: 40, clientY: 40}));
+    menuItem('Table: fit to text').click();
+    await settled();
+    expect(!topWrap().classList.contains('reader-table-wide') && window.__messages.at(-1) === 'tableLayout:40:' + fp40 + ':0', 'The menu fits the table back to the text, and that choice is kept too');
+    tableMenu();
+    expect(menuLabels().includes('Table width: as in settings'), 'A table with its own choice offers to follow the setting again');
+    menuItem('Table width: as in settings').click();
+    await settled();
+    expect(!topWrap().classList.contains('reader-table-wide') && window.__messages.at(-1) === 'tableLayout:40:', '"As in settings" forgets the table\'s own choice');
+    tableMenu();
+    expect(!menuLabels().includes('Table width: as in settings'), 'A table that follows the setting has nothing to reset');
+    document.dispatchEvent(new KeyboardEvent('keydown', {key: 'Escape', bubbles: true}));
+    window.__emit({type: 'documentState', kind: 'tableLayout', bufferId: '40', value: fp40 + ':1;abc:1'});
+    await settled();
+    expect(topWrap().classList.contains('reader-table-wide'), 'A choice kept with the file comes back from the host; malformed entries are skipped');
+    window.__messages.length = 0;
+    window.__emit({type: 'documentState', kind: 'tableLayout', bufferId: '40', value: ''});
+    await settled();
+    expect(topWrap().classList.contains('reader-table-wide') && window.__messages.at(-1) === 'tableLayout:40:' + fp40 + ':1', 'A choice the host could not keep yet (untitled tab, then saved) goes back to it instead of being lost');
+    settings(); row('Typography').click(); row('Wide tables').click();
+    await settled();
+    expect(window._wideTables === true && window.__messages.at(-1) === 'wideTables:true' && topWrap().classList.contains('reader-table-wide') && row('Wide tables').getAttribute('aria-pressed') === 'true', 'The Wide tables setting puts every too-wide table across the pane');
+    topWrap().readerWidthButton.click();
+    await settled();
+    row('Wide tables').click(); row('Wide tables').click(); // off and on again
+    await settled();
+    expect(window._wideTables === true && !topWrap().classList.contains('reader-table-wide'), 'The setting does not undo a table\'s own Fit to text');
+    topWrap().readerWidthButton.click();
+    await settled();
+    row('Wide tables').click();
+    await settled();
+    expect(window._wideTables === false && window.__messages.at(-1) === 'wideTables:false' && topWrap().classList.contains('reader-table-wide'), 'Nor a table\'s own Full width when the setting goes off');
+    closeThemePopover();
+    tableMenu();
+    menuItem('Table width: as in settings').click();
+    await settled();
+    expect(!topWrap().classList.contains('reader-table-wide'), 'Following the setting again fits the table to the text');
+    // A paragraph in a cell of a table that scrolls anyway wraps once the table reaches 2.5 text columns; a wide
+    // table in a list scrolls inside its own wrap and offers no width switch (it cannot break out).
+    const proseCell = 'word '.repeat(150).trim();
+    await render('|' + Array.from({length: numCols}, (_, i) => ' Measure' + i + 'Long |').join('') + ' Note |\n|' + '---:|'.repeat(numCols) + '---|\n|' +
+        Array.from({length: numCols}, () => ' 100.00 |').join('') + ' ' + proseCell + ' |\n\n- Item\n\n  |' + Array.from({length: numCols}, (_, i) => ' Nested' + i + 'Measure |').join('') +
+        '\n  |' + '---|'.repeat(numCols) + '\n  |' + Array.from({length: numCols}, () => ' 100.00 |').join('') + '\n', '41');
+    const proseWrap = topWrap(), nestedWrap = document.querySelector('#content li .reader-table-wrap');
+    const proseWidth = proseWrap.querySelector('table').getBoundingClientRect().width, column41 = document.getElementById('content').clientWidth;
+    expect(proseWrap.classList.contains('reader-table-overflow') && proseWidth > column41 && proseWidth <= column41 * 2.5 + 2, 'A paragraph in a cell wraps instead of stretching the row past 2.5 text columns (' + Math.round(proseWidth) + ')');
+    expect(nestedWrap && nestedWrap.classList.contains('reader-table-overflow') && nestedWrap.readerWidthButton.hidden && nestedWrap.scrollWidth > nestedWrap.clientWidth, 'A wide table in a list scrolls in place without a width switch');
 
     await render('# Same\n\n# Same\n\n# Привет Мир!\n\n# !!!\n');
     expect(window.readerDocumentIndex.headings.map(item => item.id).join(',') === 'same,same-1,привет-мир,section', 'StableHeadingAnchors unicode and duplicates');
@@ -543,5 +645,6 @@ async () => {
     window.__emit({type: 'render', markdown: '', themeId: window._themeId, isDark: true, isBiDi: true});
     finishAnimations();
     expect(document.getElementById('content').textContent.includes('No content to preview'), 'An empty document clears the old preview');
+    if (failures.length) throw new Error(failures.length + ' of ' + (checks.length + failures.length) + ' checks failed');
     return {checks: checks.length, themes: options.length, settings: 13, gold, passed: true};
 }

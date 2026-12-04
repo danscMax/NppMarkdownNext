@@ -8,7 +8,7 @@ NppMarkdownNext is an ultra-lightweight native Markdown reader and live preview 
 - **Kelk BiDiCore & BidiView**: Flawless Persian, Arabic, Urdu, and Hebrew bidirectional layout with Unicode script classification, character normalization, and isolated code blocks.
 - **GFM & Extensions**:
   - Headings, blockquotes, callout alerts (`[!NOTE]`, `[!TIP]`, `[!WARNING]`, `[!هشدار]`, `[!ВАЖНО]`, `[!ВНИМАНИЕ]` …).
-  - GFM Tables with column alignment. A table wider than the reading column uses the free pane width; drag a header cell's right edge to resize a column (double-click resets). Widths are remembered per file across restarts.
+  - GFM Tables with column alignment. A table wider than the reading column stays in it and scrolls sideways (a fade marks the hidden side; Shift+wheel or, after Tab, the arrow keys pan it); its **Full width** button or right-click menu spreads it over the whole pane instead, and *Settings → Typography → Wide tables* makes that the default. Drag a header cell's right edge to resize a column (double-click resets). Column widths and each table's width choice are remembered per file across restarts.
   - Footnotes (`text[^1]` … `[^1]: note`).
   - Interactive Task Lists (`- [ ]`, `- [x]`) that synchronize directly with the Notepad++ editor buffer (your selection stays where it was).
   - Images with paths relative to the document's folder; links to other local files open in Notepad++ (documents and images in their default app).
@@ -102,11 +102,14 @@ ZoomLevelPercent=100
 ; Language of the plugin's menus and messages: auto (as Notepad++), en or ru
 ReaderLanguage=auto
 
+; Tables wider than the text column: 0 = fit the column and scroll sideways, 1 = use the whole pane
+WideTables=0
+
 ; Comma-separated list of file extensions that trigger auto-render
 SupportedExtensions=.md,.markdown,.mdown,.mkd,.rst
 ```
 
-Only settings changed in this Notepad++ window are written, so two open instances do not overwrite each other's choices. Per-document reader state (resized table columns, the reading place) is kept separately in `NppMarkdownNext.documents.ini` in the same folder (one line per document, keyed by a hash of its path; it follows a renamed or saved-as document).
+Only settings changed in this Notepad++ window are written, so two open instances do not overwrite each other's choices. Per-document reader state (resized table columns, each table's width choice, the reading place) is kept separately in `NppMarkdownNext.documents.ini` in the same folder (one line per document, keyed by a hash of its path; it follows a renamed or saved-as document).
 
 ## Architecture
 
