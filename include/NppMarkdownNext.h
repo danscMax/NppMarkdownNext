@@ -13,7 +13,7 @@
 struct HtmlExportContent { bool present = false; std::string htmlUtf8; std::wstring text; };
 
 // Reader state remembered per document (column widths, reading place), see NppMarkdownNext.documents.ini.
-enum class DocumentState { TableWidths = 0, ReadingPosition = 1 };
+enum class DocumentState { TableWidths = 0, ReadingPosition = 1, TableLayout = 2 };
 
 class NppMarkdownNext {
 public:
@@ -73,6 +73,7 @@ private:
     void SetPanelVisible(bool visible);
     void SyncHideEditorMenuItem();
     void UpdateHostLayout();
+    void UpdateViewerSleep();
     void UpdateOverlayBounds();
     void ScheduleOverlaySync();
     void InstallHostSubclasses();
@@ -140,6 +141,7 @@ private:
     bool m_shuttingDown = false;
     bool m_forceRenderPending = false;
     bool m_recoveryQueued = false;
+    bool m_viewerAsleep = false; // WebView2 closed after the panel stayed hidden; showing it creates a new one
     bool m_hasRecoveryAttempt = false;
     ULONGLONG m_lastRecoveryTick = 0;
     UINT_PTR m_viewerGeneration = 0;

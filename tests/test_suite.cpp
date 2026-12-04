@@ -753,12 +753,18 @@ void TestReaderThemes() {
     assert(loaded.contentFontSizePx == 15);
     assert(loaded.contentLineHeightPercent == 170);
     assert(loaded.contentMaxWidthPx == 860);
+    assert(!loaded.wideTables); // tables wider than the text column fit it and scroll sideways by default
     config.contentFontSizePx = 19;
     config.contentLineHeightPercent = 190;
     config.contentMaxWidthPx = 680;
+    config.wideTables = true;
     assert(config.Save(iniPath));
     loaded.Load(iniPath);
     assert(loaded.contentFontSizePx == 19 && loaded.contentLineHeightPercent == 190 && loaded.contentMaxWidthPx == 680);
+    assert(loaded.wideTables);
+    assert(WritePrivateProfileStringW(L"Settings", L"WideTables", nullptr, iniPath.c_str()));
+    loaded.Load(iniPath);
+    assert(!loaded.wideTables); // a missing key is the default
     assert(WritePrivateProfileStringW(L"Settings", L"ContentFontSizePx", L"999", iniPath.c_str()));
     assert(WritePrivateProfileStringW(L"Settings", L"ContentLineHeightPercent", L"0", iniPath.c_str()));
     assert(WritePrivateProfileStringW(L"Settings", L"ContentMaxWidthPx", L"NaN", iniPath.c_str()));

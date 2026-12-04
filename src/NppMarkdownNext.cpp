@@ -105,12 +105,20 @@ bool IsOnSameShare(const std::wstring& target, const std::wstring& document) {
 }
 
 // Each kind of per-document state: its INI section, the reader's message prefix and the characters its wire
-// format may use (validated both ways; see persistTableWidths / persistReadingPosition in the reader).
-struct DocumentStateSpec { const wchar_t* section; const wchar_t* message; const wchar_t* charset; size_t maxLength; };
+// format may use (validated both ways; see persistTableWidths / persistReadingPosition / persistTableLayout in the reader).
+struct DocumentStateSpec { DocumentState kind; const wchar_t* section; const wchar_t* message; const wchar_t* charset; size_t maxLength; };
 constexpr DocumentStateSpec kDocumentStates[] = {
-    {L"Widths", L"tableWidths", L"0123456789abcdef:,;", 4096},  // "fp:w,w;fp:w"
-    {L"Reading", L"readingPosition", L"0123456789:-", 24},       // "line:offset"
+    {DocumentState::TableWidths, L"Widths", L"tableWidths", L"0123456789abcdef:,;", 4096},         // "fp:w,w;fp:w"
+    {DocumentState::ReadingPosition, L"Reading", L"readingPosition", L"0123456789:-", 24},          // "line:offset"
+    {DocumentState::TableLayout, L"TableLayout", L"tableLayout", L"0123456789abcdef:;", 2048},      // "fp:1;fp:0" (1 = whole pane)
 };
+// Spec() indexes by the enum value, so each row must sit at its own kind's position.
+constexpr bool DocumentStatesInOrder() {
+    for (size_t index = 0; index < std::size(kDocumentStates); ++index)
+        if (static_cast<size_t>(kDocumentStates[index].kind) != index) return false;
+    return true;
+}
+static_assert(DocumentStatesInOrder(), "kDocumentStates rows must follow the DocumentState order");
 const DocumentStateSpec& Spec(DocumentState kind) { return kDocumentStates[static_cast<size_t>(kind)]; }
 bool IsDocumentStateValue(DocumentState kind, const std::wstring& value) {
     return value.size() <= Spec(kind).maxLength && value.find_first_not_of(Spec(kind).charset) == std::wstring::npos;
@@ -188,7 +196,7 @@ void NppMarkdownNext::Cleanup() {
     m_queuedExportContent = {};
     m_pendingExportWarnings.clear();
     ++m_viewerGeneration;
-    if (m_hPanel) { KillTimer(m_hPanel, IDT_RENDER_DEBOUNCE); KillTimer(m_hPanel, IDT_VIEWER_LOADING); }
+    if (m_hPanel) { KillTimer(m_hPanel, IDT_RENDER_DEBOUNCE); KillTimer(m_hPanel, IDT_VIEWER_LOADING); KillTimer(m_hPanel, IDT_VIEWER_SLEEP); }
     RemoveHostSubclasses();
     m_overlayActive = false;
     m_suppressDockNotification = false;
@@ -312,6 +320,7 @@ bool NppMarkdownNext::CreatePanelWindow() {
         if (m_isPanelVisible) {
             RequestRenderDebounced(true);
         }
+        UpdateViewerSleep(); // a page that became ready behind a hidden panel starts its sleep countdown
         if (m_openSettingsPending) {
             m_openSettingsPending = false;
             m_webViewViewer.ExecuteScript(L"window.openSettingsPopover();");
@@ -731,6 +740,20 @@ void NppMarkdownNext::UpdateHostLayout() {
             ShowWindow(m_hRetryViewer, SW_HIDE);
         }
     }
+    UpdateViewerSleep();
+}
+
+// A hidden panel's WebView2 holds ~100 MB: hidden, it drops to low memory at once (WebView2Viewer::SetVisible) and
+// is closed after VIEWER_SLEEP_DELAY_MS; shown again, a closed one is created anew and gets the document, its
+// widths, table layouts and reading place from the host, as after a crash. Session-only reader state is lost.
+void NppMarkdownNext::UpdateViewerSleep() {
+    if (m_shuttingDown || !m_hPanel) return;
+    if (m_isPanelVisible) {
+        KillTimer(m_hPanel, IDT_VIEWER_SLEEP);
+        if (std::exchange(m_viewerAsleep, false)) InitializeViewer();
+    } else if (!m_viewerAsleep && m_webViewViewer.IsInitialized()) {
+        SetTimer(m_hPanel, IDT_VIEWER_SLEEP, VIEWER_SLEEP_DELAY_MS, nullptr);
+    }
 }
 
 void NppMarkdownNext::SetPanelVisible(bool visible) {
@@ -915,10 +938,10 @@ void NppMarkdownNext::OnSettingsMessage(const std::wstring& message) {
         OpenLink(message.substr(9));
         return;
     }
-    for (const DocumentState kind : {DocumentState::TableWidths, DocumentState::ReadingPosition}) {
-        const std::wstring prefix = std::wstring(Spec(kind).message) + L":";
+    for (const auto& spec : kDocumentStates) {
+        const std::wstring prefix = std::wstring(spec.message) + L":";
         if (message.starts_with(prefix)) {
-            SaveDocumentStateMessage(kind, message.substr(prefix.size()));
+            SaveDocumentStateMessage(spec.kind, message.substr(prefix.size()));
             return;
         }
     }
@@ -940,6 +963,8 @@ void NppMarkdownNext::OnSettingsMessage(const std::wstring& message) {
         m_config.contentLineHeightPercent = *value;
     } else if (auto value = ReadingMessageValue(message, L"readingWidth:", kReadingWidthPresets)) {
         m_config.contentMaxWidthPx = *value;
+    } else if (message == L"wideTables:true" || message == L"wideTables:false") {
+        m_config.wideTables = message == L"wideTables:true";
     } else if (message == L"readerLanguage:auto" || message == L"readerLanguage:en" || message == L"readerLanguage:ru") {
         m_config.readerLanguage = message.substr(15);
         ApplyReaderLanguage();
@@ -1166,8 +1191,8 @@ bool NppMarkdownNext::ExecuteRender(bool force) {
     m_webViewViewer.SetDocumentFolder(folder);
     // Forced renders (tab switch, panel shown, page reload) refresh the saved widths; typing renders keep the reader's copy.
     if (force && !folder.empty()) {
-        for (const DocumentState kind : {DocumentState::TableWidths, DocumentState::ReadingPosition})
-            m_webViewViewer.SetDocumentState(Spec(kind).message, bufferId, LoadDocumentState(kind, currentPath));
+        for (const auto& spec : kDocumentStates)
+            m_webViewViewer.SetDocumentState(spec.message, bufferId, LoadDocumentState(spec.kind, currentPath));
     }
 
     if (m_webViewViewer.UpdateMarkdown(utf8Content, docTitle, isDark, m_config.isSmartBiDiEnabled, caretLine, bufferId)) {
@@ -1195,9 +1220,11 @@ std::wstring NppMarkdownNext::LoadDocumentState(DocumentState kind, const std::w
 // Keeps the value for the session even when the file cannot be written (and says so).
 // shortcut: entries of deleted files are never pruned (~100 bytes each); add LRU pruning if the file ever grows large.
 void NppMarkdownNext::StoreDocumentState(DocumentState kind, const std::wstring& path, const std::wstring& value) {
-    std::wstring& cached = m_documentStateCache[std::wstring(Spec(kind).section) + L"/" + DocumentKey(path)];
-    if (cached == value) return;
-    cached = value;
+    // Skip only a value this session already stored: after a restart the cache is empty, and a reset (empty value)
+    // must still remove the entry the file holds.
+    const std::wstring key = std::wstring(Spec(kind).section) + L"/" + DocumentKey(path);
+    if (auto cached = m_documentStateCache.find(key); cached != m_documentStateCache.end() && cached->second == value) return;
+    m_documentStateCache[key] = value;
     if (m_documentStatePath.empty()) return;
     if (!WritePrivateProfileStringW(Spec(kind).section, DocumentKey(path).c_str(), value.empty() ? nullptr : value.c_str(), m_documentStatePath.c_str())) {
         const DWORD error = GetLastError();
@@ -1209,13 +1236,13 @@ void NppMarkdownNext::StoreDocumentState(DocumentState kind, const std::wstring&
     }
 }
 
-// Save As / rename: the document keeps its column widths and reading place under the new name (copied, so a
-// Save As leaves the original's state in place too).
+// Save As / rename: the document keeps its column widths, reading place and table layouts under the new name
+// (copied, so a Save As leaves the original's state in place too).
 void NppMarkdownNext::CopyDocumentState(const std::wstring& from, const std::wstring& to) {
     if (from.find(L'\\') == std::wstring::npos || to.find(L'\\') == std::wstring::npos || DocumentKey(from) == DocumentKey(to)) return;
-    for (const DocumentState kind : {DocumentState::TableWidths, DocumentState::ReadingPosition}) {
-        const std::wstring value = LoadDocumentState(kind, from);
-        if (!value.empty() && LoadDocumentState(kind, to).empty()) StoreDocumentState(kind, to, value);
+    for (const auto& spec : kDocumentStates) {
+        const std::wstring value = LoadDocumentState(spec.kind, from);
+        if (!value.empty() && LoadDocumentState(spec.kind, to).empty()) StoreDocumentState(spec.kind, to, value);
     }
 }
 
@@ -1497,6 +1524,7 @@ LRESULT CALLBACK NppMarkdownNext::PanelWndProc(HWND hwnd, UINT msg, WPARAM wPara
                 ShowWindow(self->m_hViewerStatus, SW_HIDE);
                 ShowWindow(self->m_hRetryViewer, SW_HIDE);
             }
+            self->UpdateViewerSleep();
             return 0;
         }
 
@@ -1510,6 +1538,7 @@ LRESULT CALLBACK NppMarkdownNext::PanelWndProc(HWND hwnd, UINT msg, WPARAM wPara
                 KillTimer(hwnd, IDT_RENDER_DEBOUNCE);
                 self->m_forceRenderPending = false;
                 self->m_webViewViewer.SetVisible(false);
+                self->UpdateViewerSleep();
                 int cmdId = GetPluginCmdId(CMD_TOGGLE_PANEL);
                 if (cmdId > 0) {
                     SendMessage(self->m_nppData._nppHandle, NPPM_SETMENUITEMCHECK, (WPARAM)cmdId, FALSE);
@@ -1524,6 +1553,17 @@ LRESULT CALLBACK NppMarkdownNext::PanelWndProc(HWND hwnd, UINT msg, WPARAM wPara
                 KillTimer(hwnd, IDT_RENDER_DEBOUNCE);
                 bool force = std::exchange(self->m_forceRenderPending, false);
                 if (!self->m_shuttingDown && self->m_isPanelVisible) self->ExecuteRender(force);
+                return 0;
+            }
+            if (wParam == IDT_VIEWER_SLEEP) {
+                KillTimer(hwnd, IDT_VIEWER_SLEEP);
+                if (self->m_shuttingDown || self->m_isPanelVisible || self->m_viewerAsleep) return 0;
+                if (self->m_exportInProgress) { self->UpdateViewerSleep(); return 0; } // an export needs the page
+                NppLog("Panel hidden for %u min: closing WebView2", static_cast<unsigned>(VIEWER_SLEEP_DELAY_MS / 60000));
+                ++self->m_viewerGeneration; // callbacks of the closed viewer are stale
+                KillTimer(hwnd, IDT_VIEWER_LOADING);
+                self->m_webViewViewer.Close();
+                self->m_viewerAsleep = true;
                 return 0;
             }
             if (wParam == IDT_VIEWER_LOADING) {

@@ -451,6 +451,15 @@ struct ReaderLifecycleTestPeer {
         assert(host.m_config.contentMaxWidthPx == 0);
         host.OnSettingsMessage(L"readingWidth:860");
         assert(host.m_config.contentMaxWidthPx == 860);
+
+        // The wide-tables default takes exactly true or false; the reader gets it back with the settings
+        fixture.messages.clear();
+        host.OnSettingsMessage(L"wideTables:true");
+        assert(host.m_config.wideTables && fixture.Count(L"\"wideTables\":true") == 1);
+        host.OnSettingsMessage(L"wideTables:yes");
+        assert(host.m_config.wideTables);
+        host.OnSettingsMessage(L"wideTables:false");
+        assert(!host.m_config.wideTables && fixture.Count(L"\"wideTables\":false") == 1);
     }
 
     static void LinksOpenOnlySafeTargets() {
@@ -537,6 +546,29 @@ struct ReaderLifecycleTestPeer {
         assert(fixture.host.LoadDocumentState(DocumentState::TableWidths, oldPath) == L"0a1b2c3d:150,250");
     }
 
+    // A hidden panel's viewer is closed when its countdown ends and created again when the panel is shown
+    static void HiddenPanelViewerSleepsAndWakes() {
+        Fixture fixture;
+        auto& host = fixture.host;
+        int starts = 0;
+        host.m_testInitializeViewer = [&] { ++starts; return true; };
+        host.SetPanelVisible(true);
+        fixture.Ready();
+        SendMessage(host.m_hPanel, WM_TIMER, IDT_VIEWER_SLEEP, 0); // a stray tick while shown changes nothing
+        assert(!host.m_viewerAsleep && host.m_webViewViewer.IsInitialized());
+        host.SetPanelVisible(false);
+        assert(!host.m_viewerAsleep);
+        const auto generation = host.m_viewerGeneration;
+        SendMessage(host.m_hPanel, WM_TIMER, IDT_VIEWER_SLEEP, 0);
+        assert(host.m_viewerAsleep && !host.m_webViewViewer.IsInitialized() && host.m_viewerGeneration == generation + 1);
+        SendMessage(host.m_hPanel, WM_TIMER, IDT_VIEWER_SLEEP, 0);
+        assert(host.m_viewerAsleep && starts == 0);
+        host.SetPanelVisible(true);
+        assert(!host.m_viewerAsleep && starts == 1);
+        host.SetPanelVisible(true); // already awake: no second start
+        assert(starts == 1);
+    }
+
     static void TableWidthsPersistPerDocument() {
         Fixture fixture;
         fixture.host.SetPanelVisible(true);
@@ -554,6 +586,22 @@ struct ReaderLifecycleTestPeer {
         fixture.host.OnBufferActivated();
         fixture.Tick();
         assert(fixture.Count(L"\"kind\":\"tableWidths\"") == 1 && fixture.Count(L"\"value\":\"0a1b2c3d:120,200\"") == 1);
+        // A table's own width choice (whole pane or text column) is kept the same way, in its own section
+        fixture.host.OnSettingsMessage(L"tableLayout:" + id + L":0a1b2c3d:1;0a1b2c3e:0");
+        fixture.host.OnSettingsMessage(L"tableLayout:" + id + L":0a1b2c3d:1,0"); // ',' is not part of this format
+        assert(fixture.host.LoadDocumentState(DocumentState::TableLayout, fixture.editor.path) == L"0a1b2c3d:1;0a1b2c3e:0");
+        assert(fixture.host.LoadDocumentState(DocumentState::TableWidths, fixture.editor.path) == L"0a1b2c3d:120,200");
+        fixture.host.m_documentStateCache.clear();
+        assert(fixture.host.LoadDocumentState(DocumentState::TableLayout, fixture.editor.path) == L"0a1b2c3d:1;0a1b2c3e:0");
+        fixture.messages.clear();
+        fixture.host.OnBufferActivated();
+        fixture.Tick();
+        assert(fixture.Count(L"\"kind\":\"tableLayout\"") == 1 && fixture.Count(L"\"value\":\"0a1b2c3d:1;0a1b2c3e:0\"") == 1);
+        // A reset in a restarted Notepad++ (nothing cached yet) still removes the entry from the file
+        fixture.host.m_documentStateCache.clear();
+        fixture.host.OnSettingsMessage(L"tableLayout:" + id + L":");
+        fixture.host.m_documentStateCache.clear();
+        assert(fixture.host.LoadDocumentState(DocumentState::TableLayout, fixture.editor.path).empty());
         fixture.messages.clear();
         fixture.editor.text = "# Typed\n";
         fixture.host.OnDocModified();
@@ -878,6 +926,7 @@ int main(int argc, char** argv) {
         {"ForceEmptyAndManualText", Peer::ForceEmptyAndManualText},
         {"SaveAsAndRenamePolicy", Peer::SaveAsAndRenamePolicy},
         {"SettingsWarningLifecycle", Peer::SettingsWarningLifecycle},
+        {"HiddenPanelViewerSleepsAndWakes", Peer::HiddenPanelViewerSleepsAndWakes},
         {"TableWidthsPersistPerDocument", Peer::TableWidthsPersistPerDocument},
         {"ReadingPlaceAndRenames", Peer::ReadingPlaceAndRenames},
         {"LinksOpenOnlySafeTargets", Peer::LinksOpenOnlySafeTargets},

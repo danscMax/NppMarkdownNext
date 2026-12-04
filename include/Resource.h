@@ -25,6 +25,8 @@
 #define RENDER_DEBOUNCE_DELAY_MS       50
 #define IDT_VIEWER_LOADING             3002
 #define VIEWER_LOADING_TIMEOUT_MS      20000
+#define IDT_VIEWER_SLEEP               3003
+#define VIEWER_SLEEP_DELAY_MS          600000  // a panel hidden this long closes its WebView2
 
 #define WM_APP_VIEWER_RECOVERY         (WM_APP + 0x41)
 #define WM_APP_EXPORT_REQUEST          (WM_APP + 0x42)

@@ -73,6 +73,65 @@ bool ParseCheckboxRequest(const std::wstring& value, CheckboxRequest& request) {
     return true;
 }
 
+// The WEBVIEW2_* overrides Microsoft documents for the loader (WEBVIEW2_USER_DATA_FOLDER replaces the folder,
+// WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS adds switches), applied here because the WebView2 158 loader no longer
+// applies them itself (probed 2026-12: neither variable reached the browser). The native smoke test opens its
+// isolated folder and CDP port through them.
+std::wstring EnvironmentOverride(const wchar_t* name) {
+    std::wstring value(GetEnvironmentVariableW(name, nullptr, 0), L'\0'); // the size includes the terminator
+    if (value.empty()) return value;
+    value.resize(GetEnvironmentVariableW(name, value.data(), static_cast<DWORD>(value.size())));
+    return value;
+}
+
+// Only AdditionalBrowserArguments is set; the rest keep the loader's defaults. Fixed after construction, so no
+// method allocates anything but the returned copies (nothing may throw across the COM boundary).
+class BrowserArgumentsOptions : public ICoreWebView2EnvironmentOptions {
+    LONG m_ref = 1;
+    const std::wstring m_arguments;
+    static HRESULT Copy(const wchar_t* value, LPWSTR* out) {
+        if (!out) return E_POINTER;
+        const size_t size = wcslen(value) + 1;
+        *out = static_cast<LPWSTR>(CoTaskMemAlloc(size * sizeof(wchar_t)));
+        if (!*out) return E_OUTOFMEMORY;
+        wmemcpy(*out, value, size);
+        return S_OK;
+    }
+public:
+    // CORE_WEBVIEW_TARGET_PRODUCT_VERSION of the WebView2 SDK that build.ps1 pins (its header needs WRL, so the
+    // value is copied here; build.ps1 checks that the two still match).
+    static constexpr const wchar_t* kTargetBrowserVersion = L"152.0.4191.47";
+    explicit BrowserArgumentsOptions(std::wstring arguments) : m_arguments(std::move(arguments)) {}
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppvObject) override {
+        if (!ppvObject) return E_POINTER;
+        if (riid == IID_IUnknown || riid == IID_ICoreWebView2EnvironmentOptions) {
+            *ppvObject = static_cast<ICoreWebView2EnvironmentOptions*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppvObject = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return InterlockedIncrement(&m_ref); }
+    ULONG STDMETHODCALLTYPE Release() override {
+        ULONG ref = InterlockedDecrement(&m_ref);
+        if (ref == 0) delete this;
+        return ref;
+    }
+    HRESULT STDMETHODCALLTYPE get_AdditionalBrowserArguments(LPWSTR* value) override { return Copy(m_arguments.c_str(), value); }
+    HRESULT STDMETHODCALLTYPE put_AdditionalBrowserArguments(LPCWSTR) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE get_Language(LPWSTR* value) override { return Copy(L"", value); }
+    HRESULT STDMETHODCALLTYPE put_Language(LPCWSTR) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE get_TargetCompatibleBrowserVersion(LPWSTR* value) override { return Copy(kTargetBrowserVersion, value); }
+    HRESULT STDMETHODCALLTYPE put_TargetCompatibleBrowserVersion(LPCWSTR) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE get_AllowSingleSignOnUsingOSPrimaryAccount(BOOL* allow) override {
+        if (!allow) return E_POINTER;
+        *allow = FALSE;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE put_AllowSingleSignOnUsingOSPrimaryAccount(BOOL) override { return E_NOTIMPL; }
+};
+
 class EnvironmentCompletedHandler : public ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler {
     LONG m_ref = 1;
     std::function<HRESULT(HRESULT, ICoreWebView2Environment*)> m_func;
@@ -390,11 +449,15 @@ bool WebView2Viewer::Initialize(HWND hParentWnd, const std::wstring& userDataDir
         GetTempPathW(MAX_PATH, tempPath);
         targetUserData = std::wstring(tempPath) + L"NppMarkdownNext_WebView2";
     }
+    if (const std::wstring folder = EnvironmentOverride(L"WEBVIEW2_USER_DATA_FOLDER"); !folder.empty()) targetUserData = folder;
     CreateDirectoryW(targetUserData.c_str(), nullptr);
 
     auto* envHandler = new EnvironmentCompletedHandler(MakeEnvironmentCallback());
+    const std::wstring arguments = EnvironmentOverride(L"WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS");
+    BrowserArgumentsOptions* options = arguments.empty() ? nullptr : new BrowserArgumentsOptions(arguments);
 
-    HRESULT hr = pfnCreate(nullptr, targetUserData.c_str(), nullptr, envHandler);
+    HRESULT hr = pfnCreate(nullptr, targetUserData.c_str(), options, envHandler);
+    if (options) options->Release();
     envHandler->Release();
     if (FAILED(hr)) {
         NppLog("WebView2 Initialize: CreateEnvironment hr=0x%08X", (unsigned)hr);
@@ -642,6 +705,15 @@ void WebView2Viewer::SetVisible(bool visible) {
     if (m_pController) {
         m_pController->put_IsVisible(visible ? TRUE : FALSE);
     }
+    // A loaded page that is hidden asks WebView2 to drop to low memory (it may page memory out); shown again, it
+    // goes back to normal. A page still loading keeps the normal level, so the load is not slowed.
+    if (!m_pWebView || (!visible && !m_pageReady)) return;
+    ICoreWebView2_19* webView19 = nullptr;
+    if (SUCCEEDED(m_pWebView->QueryInterface(IID_ICoreWebView2_19, reinterpret_cast<void**>(&webView19))) && webView19) {
+        webView19->put_MemoryUsageTargetLevel(visible ? COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_NORMAL
+                                                      : COREWEBVIEW2_MEMORY_USAGE_TARGET_LEVEL_LOW);
+        webView19->Release();
+    }
 }
 
 void WebView2Viewer::NotifyParentWindowPositionChanged() {
@@ -770,6 +842,7 @@ void WebView2Viewer::SyncUiState(const PluginConfig& config) {
          << L",\"fontSizePx\":" << config.contentFontSizePx
          << L",\"lineHeightPercent\":" << config.contentLineHeightPercent
          << L",\"maxWidthPx\":" << config.contentMaxWidthPx
+         << L",\"wideTables\":" << (config.wideTables ? L"true" : L"false")
          << L",\"outlineWidthPx\":" << config.outlineWidthPx
          << L",\"language\":\"" << (ReaderTextRussian() ? L"ru" : L"en") << L"\""
          << L",\"languageSetting\":\"" << EscapeJsonString(config.readerLanguage) << L"\"}";
