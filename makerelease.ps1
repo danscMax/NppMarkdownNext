@@ -1,5 +1,9 @@
 # Release packaging and the build provenance shared with build.ps1.
-param([switch]$FunctionsOnly)
+# -Architecture packages only the named builds (e.g. x64 when this machine has no x86/arm64 compilers and the
+# bin\x86, bin\arm64 folders hold older builds); by default every build present must be current. The variable has
+# its own name because build.ps1 and the tests dot-source this file next to their own $architecture variables.
+param([switch]$FunctionsOnly,
+      [Alias('Architecture')][ValidateSet('x64','x86','arm64')][string[]]$PackageArchitectures = @('x64','x86','arm64'))
 $ErrorActionPreference = 'Stop'
 $script:PluginRoot = $PSScriptRoot
 # The version lives in include/Version.h (also read by the resource file and the About texts).
@@ -13,14 +17,18 @@ function Get-PluginSourceState {
     $paths = @(& git -c core.quotepath=false -C $script:PluginRoot ls-files -co --exclude-standard -- @scope)
     if ($LASTEXITCODE -ne 0) { throw 'Cannot enumerate the build inputs.' }
     $unique = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
-    foreach ($path in $paths) { [void]$unique.Add($path.Replace('\','/')) }
+    # a tracked file deleted in the working copy is simply not an input any more (git status marks the tree dirty)
+    foreach ($path in $paths) { if (Test-Path -LiteralPath (Join-Path $script:PluginRoot $path) -PathType Leaf) { [void]$unique.Add($path.Replace('\','/')) } }
     $sorted = [string[]]@($unique)
     [Array]::Sort($sorted, [StringComparer]::Ordinal)
+    # Each file as git stores it: hash-object applies .gitattributes (text=auto), so a working copy that only
+    # switched between CRLF and LF (git stash pop, a checkout) keeps its digest and needs no rebuild.
+    $OutputEncoding = [Text.UTF8Encoding]::new($false) # Windows PowerShell pipes ASCII to programs by default
+    $hashes = @($sorted | & git -C $script:PluginRoot hash-object --stdin-paths)
+    if ($LASTEXITCODE -ne 0 -or $hashes.Count -ne $sorted.Count) { throw 'Cannot hash the build inputs.' }
     $record = [Text.StringBuilder]::new()
-    foreach ($path in $sorted) {
-        $file = Get-Item -LiteralPath (Join-Path $script:PluginRoot $path)
-        $hash = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
-        [void]$record.Append($path).Append([char]0).Append($file.Length).Append([char]0).Append($hash).Append([char]10)
+    for ($index = 0; $index -lt $sorted.Count; $index++) {
+        [void]$record.Append($sorted[$index]).Append([char]0).Append($hashes[$index]).Append([char]10)
     }
     $sha = [Security.Cryptography.SHA256]::Create()
     try { $digest = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($record.ToString()))).Replace('-','').ToLowerInvariant() }
@@ -105,12 +113,21 @@ function Assert-PluginArchive([string]$ArchivePath) {
     } finally { $zip.Dispose() }
 }
 
-function New-PluginArchive([string]$Architecture, [string]$BinaryDirectory) {
+# The build's provenance must name this architecture and the current sources; returns it.
+function Assert-PluginBuildCurrent([string]$Architecture, [string]$BinaryDirectory) {
     $infoPath = Join-Path $BinaryDirectory 'build-info.json'
-    $info = Get-Content -LiteralPath $infoPath -Raw | ConvertFrom-Json
+    $info = if (Test-Path -LiteralPath $infoPath -PathType Leaf) { Get-Content -LiteralPath $infoPath -Raw | ConvertFrom-Json }
     $state = Get-PluginSourceState
-    if ($info.architecture -ne $Architecture -or $info.source.commit -ne $state.commit -or
-        $info.source.treeDigest -ne $state.treeDigest) { throw 'Stale build-info; rebuild before packaging.' }
+    if (!$info -or $info.architecture -ne $Architecture -or $info.source.commit -ne $state.commit -or
+        $info.source.treeDigest -ne $state.treeDigest) {
+        throw "Stale $Architecture build-info; rebuild before packaging, or package only fresh builds with -Architecture."
+    }
+    $info
+}
+
+function New-PluginArchive([string]$Architecture, [string]$BinaryDirectory) {
+    $info = Assert-PluginBuildCurrent $Architecture $BinaryDirectory
+    $infoPath = Join-Path $BinaryDirectory 'build-info.json'
     $release = Join-Path $script:PluginRoot 'Release'
     New-Item -ItemType Directory -Path $release -Force | Out-Null
     $stage = Join-Path $release ('stage-' + $Architecture + '-' + [Guid]::NewGuid().ToString('N'))
@@ -149,13 +166,19 @@ function New-PluginArchive([string]$Architecture, [string]$BinaryDirectory) {
 }
 
 if ($FunctionsOnly -or $MyInvocation.InvocationName -eq '.') { return }
-$packageCount = 0
-foreach ($entry in @(@('x64','bin'),@('x86','bin\x86'),@('arm64','bin\arm64'))) {
+# Check every build first, so a stale or missing one stops the release before any archive is written.
+$builds = @(foreach ($entry in @(@('x64','bin'),@('x86','bin\x86'),@('arm64','bin\arm64'))) {
+    if ($entry[0] -notin $PackageArchitectures) { continue }
     $binaryDirectory = Join-Path $script:PluginRoot $entry[1]
-    if (Test-Path -LiteralPath (Join-Path $binaryDirectory 'NppMarkdownNext.dll')) {
-        $archive = New-PluginArchive $entry[0] $binaryDirectory
-        $packageCount++
-        Write-Host "Created verified package: $archive" -ForegroundColor Green
+    if (!(Test-Path -LiteralPath (Join-Path $binaryDirectory 'NppMarkdownNext.dll'))) {
+        if ($PSBoundParameters.ContainsKey('PackageArchitectures')) { throw "No $($entry[0]) build in $($entry[1]); build it or leave it out of -Architecture." }
+        continue
     }
+    $null = Assert-PluginBuildCurrent $entry[0] $binaryDirectory
+    [pscustomobject]@{ Architecture = $entry[0]; Directory = $binaryDirectory }
+})
+if (!$builds.Count) { throw 'No plugin binaries were found; no release packages were produced. Run build.ps1 first.' }
+foreach ($build in $builds) {
+    $archive = New-PluginArchive $build.Architecture $build.Directory
+    Write-Host "Created verified package: $archive" -ForegroundColor Green
 }
-if (!$packageCount) { throw 'No plugin binaries were found; no release packages were produced. Run build.ps1 first.' }

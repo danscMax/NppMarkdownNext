@@ -108,6 +108,19 @@ try {
     $releaseProcess = Start-Process -FilePath $shell -WindowStyle Hidden -Wait -PassThru -ArgumentList @('-NoProfile','-File',$fixtureReleaseScript) -RedirectStandardOutput (Join-Path $scratch 'single-release.out') -RedirectStandardError (Join-Path $scratch 'single-release.err')
     Assert-PackageTest ($releaseProcess.ExitCode -eq 0 -and (Test-Path -LiteralPath $archive)) 'Package_SingleArchitectureReleaseCommandSucceeds'
     $null = Assert-PluginArchive $archive
+    # An older x86 build next to a current x64 one: the default release refuses it and says how to package only x64
+    $staleX86 = Join-Path $binary 'x86'
+    New-Item -ItemType Directory -Path $staleX86 | Out-Null
+    foreach ($name in @('NppMarkdownNext.dll','WebView2Loader.dll')) { [IO.File]::WriteAllBytes((Join-Path $staleX86 $name),(New-TestPe 'x86')) }
+    [IO.File]::WriteAllText((Join-Path $staleX86 'build-info.json'),'{"architecture":"x86","source":{"commit":"0","treeDigest":"0"}}')
+    $releaseProcess = Start-Process -FilePath $shell -WindowStyle Hidden -Wait -PassThru -ArgumentList @('-NoProfile','-File',$fixtureReleaseScript) -RedirectStandardOutput (Join-Path $scratch 'stale-release.out') -RedirectStandardError (Join-Path $scratch 'stale-release.err')
+    Assert-PackageTest ($releaseProcess.ExitCode -ne 0 -and (Get-Content -LiteralPath (Join-Path $scratch 'stale-release.err') -Raw) -match 'Stale x86 build-info.*-Architecture') 'Package_StaleArchitectureFailsWithHint'
+    Remove-Item -LiteralPath $archive
+    $releaseProcess = Start-Process -FilePath $shell -WindowStyle Hidden -Wait -PassThru -ArgumentList @('-NoProfile','-File',$fixtureReleaseScript,'-Architecture','x64') -RedirectStandardOutput (Join-Path $scratch 'x64-release.out') -RedirectStandardError (Join-Path $scratch 'x64-release.err')
+    Assert-PackageTest ($releaseProcess.ExitCode -eq 0 -and (Test-Path -LiteralPath $archive) -and !(Test-Path -LiteralPath ($archive -replace '-x64\.zip$','-x86.zip'))) 'Package_ArchitectureOptionPackagesOnlyTheNamedBuild'
+    Remove-Item -LiteralPath $staleX86 -Recurse
+    $releaseProcess = Start-Process -FilePath $shell -WindowStyle Hidden -Wait -PassThru -ArgumentList @('-NoProfile','-File',$fixtureReleaseScript,'-Architecture','arm64') -RedirectStandardOutput (Join-Path $scratch 'missing-release.out') -RedirectStandardError (Join-Path $scratch 'missing-release.err')
+    Assert-PackageTest ($releaseProcess.ExitCode -ne 0 -and (Get-Content -LiteralPath (Join-Path $scratch 'missing-release.err') -Raw) -match 'No arm64 build') 'Package_RequestedArchitectureMustExist'
     Start-PluginBuild $binary
     Assert-PackageTest (!(Test-Path -LiteralPath (Join-Path $binary 'build-info.json'))) 'Package_FailedRebuildCannotReusePreviousInfo'
     [IO.File]::AppendAllText((Join-Path $fixtureRoot 'src/probe.cpp'),'changed')
@@ -138,7 +151,7 @@ try {
         Assert-PackageTest ($message -match "Failed to compile $architecture NppMarkdownNext.dll \(exit 41\)") "Package_AttemptedCompilerFailureFailsBuild $architecture"
         Assert-PackageTest (!(Test-Path -LiteralPath $staleInfo)) "Package_FailedCompilerInvalidatesStaleBuildReceipt $architecture"
     }
-    Write-Output 'PASS: PackageArchiveContract, PackageAdditionalFilesAllowed, build provenance failures, empty-release failure, single-architecture release, optional compiler failures'
+    Write-Output 'PASS: PackageArchiveContract, PackageAdditionalFilesAllowed, build provenance failures, empty-release failure, single-architecture release, stale-architecture hint, -Architecture option, optional compiler failures'
 } finally {
     $script:PluginRoot = $script:PackageTestProject
     $resolved = [IO.Path]::GetFullPath($scratch)

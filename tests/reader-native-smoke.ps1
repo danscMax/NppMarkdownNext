@@ -288,6 +288,13 @@ function Get-Panel {
     if ($panels.Count -ne 1) { throw 'Expected exactly one owned Markdown panel.' }
     return $panels[0]
 }
+# The webview, its status line and the Retry button live in a host window inside the panel (moved into an overlay
+# while the editor is hidden), so they are found by class, not as the panel's direct children.
+function Get-ViewerHost {
+    $hosts = @([NppSmokeApi]::Children($main,'NppMarkdownNextViewerHostClass'))
+    if ($hosts.Count -ne 1) { throw 'Expected exactly one owned viewer host.' }
+    return $hosts[0]
+}
 function Invoke-Menu([int]$Command) {
     Assert-OwnedNpp | Out-Null
     [NppSmokeApi]::Scalar($nppPid,$main,2072,0,$Command) | Out-Null
@@ -322,7 +329,13 @@ try {
     Assert-Check ([string]::Equals($actualConfig.TrimEnd('\'),$config,[StringComparison]::OrdinalIgnoreCase)) 'IsolatedConfigurationRoot' $actualConfig
     Assert-Restored $state 'InitialRender'
     $state = Invoke-Probe 'inspect' '' (Join-Path $runRoot 'initial-gold.png')
-    Assert-Check ($state.settings.Count -eq 12 -and @($state.settings | Where-Object { $_ -eq 'Typography' }).Count -eq 1) 'FullSettingsMenu' 'All twelve root rows including Typography and Language are present.'
+    # Every root row by name, each exactly once (rows ending in ':' carry their current value after it).
+    $expectedRows = @('Theme:','Sync with caret','Outline / TOC','Hide editor','Smart BiDi','Auto-show for Markdown','Zoom:',
+        'Reading width:','Typography','Copy HTML','Save HTML...','Dark mode:','Language:','About NppMarkdownNext')
+    $matchesRow = { param($label, $row) $label -eq $row -or ($row.EndsWith(':') -and $label.StartsWith($row)) }
+    $missingRows = @($expectedRows | Where-Object { $row = $_; @($state.settings | Where-Object { & $matchesRow $_ $row }).Count -ne 1 })
+    $unknownRows = @($state.settings | Where-Object { $label = $_; !@($expectedRows | Where-Object { & $matchesRow $label $_ }).Count })
+    Assert-Check (!$missingRows.Count -and !$unknownRows.Count) 'FullSettingsMenu' ('missing: ' + ($missingRows -join ', ') + '; unexpected: ' + ($unknownRows -join ', '))
     Assert-Check ($state.colors.background -eq 'rgb(15, 22, 40)' -and $state.colors.heading -eq 'rgb(255, 208, 0)' -and
         $state.colors.strong -eq 'rgb(237, 242, 247)' -and $state.colors.emphasis -eq 'rgb(255, 130, 63)' -and
         $state.colors.code -eq 'rgb(161, 103, 255)' -and $state.colors.quote -eq 'rgb(228, 172, 115)' -and
@@ -428,27 +441,39 @@ try {
     while (!((Test-Path -LiteralPath $tablesIni) -and [IO.File]::ReadAllText($tablesIni).Contains("=$($fingerprint):111,222")) -and $watch.Elapsed.TotalSeconds -lt 10) { Start-Sleep -Milliseconds 100 }
     Assert-Check ((Test-Path -LiteralPath $tablesIni) -and [IO.File]::ReadAllText($tablesIni).Contains("=$($fingerprint):111,222")) 'TableWidthsWrittenToFile' ([string]$fingerprint)
     $oldTarget = $state.targetId
+    $recoveryWindow = [Diagnostics.Stopwatch]::StartNew()
     Invoke-Probe 'crash-renderer' | Out-Null
     $state = Wait-State {param($s) $s.targetId -ne $oldTarget -and $s.state -eq 'ready' -and $s.text.Contains($marker)} 'RendererRecovery'
     Assert-Restored $state 'RendererRecovery'
-    # ...and a fresh page (no reader state left) gets them back from the host.
-    $width = Invoke-Probe 'evaluate' '(async()=>{for(let i=0;i<50;i++){const t=document.querySelector("#content table");if(t&&t.rows[0].cells[1].style.width)return t.rows[0].cells[1].style.width;await new Promise(r=>setTimeout(r,100));}return "none";})()'
-    Assert-Check ($width.value -eq '222px') 'TableWidthsRestoredAfterReload' ([string]$width.value)
     $report.states.rendererRecovery = $state
 
+    # A second crash inside the host's 30-second window (HandleViewerRecovery) must stop at the Retry button, so it
+    # follows the first recovery at once; the slow probes come after.
     Invoke-Probe 'crash-renderer' | Out-Null
-    $watch.Restart()
-    $retry = [IntPtr]::Zero
-    while ($watch.Elapsed.TotalSeconds -lt 15) {
-        $retry = [NppSmokeApi]::GetDlgItem((Get-Panel),5001)
-        if ($retry -ne [IntPtr]::Zero -and [NppSmokeApi]::OwnVisible($retry) -and [NppSmokeApi]::IsWindowEnabled($retry)) { break }
-        Start-Sleep -Milliseconds 100
+    $report.secondCrashAfterSeconds = [math]::Round($recoveryWindow.Elapsed.TotalSeconds, 1)
+    if ($report.secondCrashAfterSeconds -lt 25) {
+        $watch.Restart()
+        $retry = [IntPtr]::Zero
+        while ($watch.Elapsed.TotalSeconds -lt 15) {
+            $retry = [NppSmokeApi]::GetDlgItem((Get-ViewerHost),5001)
+            if ($retry -ne [IntPtr]::Zero -and [NppSmokeApi]::OwnVisible($retry) -and [NppSmokeApi]::IsWindowEnabled($retry)) { break }
+            Start-Sleep -Milliseconds 100
+        }
+        Assert-Check ($retry -ne [IntPtr]::Zero -and [NppSmokeApi]::OwnVisible($retry) -and [NppSmokeApi]::IsWindowEnabled($retry)) 'AutomaticRetryIsBounded' ("second crash after $($report.secondCrashAfterSeconds) s")
+        [NppSmokeApi]::Scalar($nppPid,(Get-ViewerHost),273,5001,$retry.ToInt64()) | Out-Null
+        $state = Wait-State {param($s) $s.state -eq 'ready' -and $s.text.Contains($marker)} 'NativeRetry'
+        Assert-Restored $state 'NativeRetry'
+        $report.states.nativeRetry = $state
+    } else {
+        # The first recovery took most of the window on this machine, so the second crash is recovered automatically
+        # (correctly); the bounded retry stays covered by the viewer lifecycle tests' injected clock.
+        $report.notChecked += "AutomaticRetryIsBounded: second crash $($report.secondCrashAfterSeconds) s after the first (window 30 s)"
+        $state = Wait-State {param($s) $s.state -eq 'ready' -and $s.text.Contains($marker)} 'RendererRecoveredAgain'
+        Assert-Restored $state 'RendererRecoveredAgain'
     }
-    Assert-Check ($retry -ne [IntPtr]::Zero -and [NppSmokeApi]::OwnVisible($retry) -and [NppSmokeApi]::IsWindowEnabled($retry)) 'AutomaticRetryIsBounded'
-    [NppSmokeApi]::Scalar($nppPid,(Get-Panel),273,5001,$retry.ToInt64()) | Out-Null
-    $state = Wait-State {param($s) $s.state -eq 'ready' -and $s.text.Contains($marker)} 'NativeRetry'
-    Assert-Restored $state 'NativeRetry'
-    $report.states.nativeRetry = $state
+    # ...and the fresh page (no reader state left) gets the column widths back from the host.
+    $width = Invoke-Probe 'evaluate' '(async()=>{for(let i=0;i<50;i++){const t=document.querySelector("#content table");if(t&&t.rows[0].cells[1].style.width)return t.rows[0].cells[1].style.width;await new Promise(r=>setTimeout(r,100));}return "none";})()'
+    Assert-Check ($width.value -eq '222px') 'TableWidthsRestoredAfterReload' ([string]$width.value)
 
     Write-Host 'Waiting 31 seconds for the documented automatic retry window.'
     $watch.Restart()
@@ -476,19 +501,26 @@ try {
     if ($app -and !$KeepOpen) {
         try {
             $record = Get-CimInstance Win32_Process -Filter "ProcessId=$nppPid" -ErrorAction SilentlyContinue
-            if ($record) {
-                Assert-OwnedNpp | Out-Null
-                if ($main -ne [IntPtr]::Zero) { [NppSmokeApi]::Scalar($nppPid,$main,16,0,0) | Out-Null }
-                if (!$app.WaitForExit(5000)) {
+            try {
+                if ($record) {
                     Assert-OwnedNpp | Out-Null
-                    Stop-Process -Id $nppPid -Force
-                    if (!$app.WaitForExit(5000)) { throw 'The owned Notepad++ process did not exit.' }
+                    if ($main -ne [IntPtr]::Zero) { try { [NppSmokeApi]::Scalar($nppPid,$main,16,0,0) | Out-Null } catch { } }
+                    # A plugin that hangs in shutdown leaves Notepad++ running without a window: a forced end fails the run
+                    $report.closedGracefully = $app.WaitForExit(15000)
+                    if (!$report.closedGracefully) {
+                        Assert-OwnedNpp | Out-Null
+                        Stop-Process -Id $nppPid -Force
+                        if (!$app.WaitForExit(5000)) { throw 'The owned Notepad++ process did not exit.' }
+                        throw 'Notepad++ did not exit within 15 s of WM_CLOSE and was ended (shutdown hang).'
+                    }
                 }
-            }
-            foreach ($browser in @(Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" | Where-Object {
-                $_.CommandLine -and $_.CommandLine.IndexOf($udf,[StringComparison]::OrdinalIgnoreCase) -ge 0
-            })) {
-                Stop-OwnedBrowser $browser.ProcessId
+            } finally {
+                # the isolated browser processes go in every case
+                foreach ($browser in @(Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" | Where-Object {
+                    $_.CommandLine -and $_.CommandLine.IndexOf($udf,[StringComparison]::OrdinalIgnoreCase) -ge 0
+                })) {
+                    Stop-OwnedBrowser $browser.ProcessId
+                }
             }
             $report.processClosed = $true
         } catch {

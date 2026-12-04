@@ -142,6 +142,20 @@ try {
     }
     function Test-InstallerAdministrator { $false }
     ${function:Close-TargetEditors} = $script:RealCloser
+    # An editor process without a window is reported at once (nothing to ask to close) and left running
+    $sleeper = [Diagnostics.ProcessStartInfo]::new((Get-Process -Id $PID).Path, '-NoProfile -Command Start-Sleep 60')
+    $sleeper.UseShellExecute = $false; $sleeper.CreateNoWindow = $true
+    $windowless = [Diagnostics.Process]::Start($sleeper)
+    try {
+        $script:RealTargets = ${function:Get-TargetEditors}
+        function Get-TargetEditors { [pscustomobject]@{ProcessId=$windowless.Id} }
+        $watch = [Diagnostics.Stopwatch]::StartNew()
+        $windowlessError = try { Close-TargetEditors 'unused' -ForceClose; '' } catch { $_.Exception.Message }
+        Assert-PackageTest ($windowlessError -match 'has no open window' -and $watch.Elapsed.TotalSeconds -lt 10 -and !$windowless.HasExited) 'Installer_WindowlessEditorReportedNotKilled'
+    } finally {
+        ${function:Get-TargetEditors} = $script:RealTargets
+        if (!$windowless.HasExited) { $windowless.Kill() }
+    }
     function Start-Process { throw 'A writable portable target must not request elevation.' }
     foreach ($hasOriginals in @($false,$true)) {
         $portable = New-InstallFixture ('public-portable-' + $hasOriginals + ' Юникод [safe]') -Existing:$hasOriginals
@@ -540,7 +554,7 @@ try {
         Assert-PackageTest ($message -match 'original target changed before replacement' -and [Convert]::ToBase64String([IO.File]::ReadAllBytes($script:HashRacePath)) -eq 'BAUG') 'Installer_RechecksOriginalAfterHashingStagedBytes'
         Assert-PackageTest (@(Get-ChildItem -LiteralPath $scratch -Filter 'staged-hash-source-race.bin.*.tmp').Count -eq 0) 'Installer_StagedHashSourceRaceCleansTemporaryFile'
     } finally { Remove-Item -LiteralPath Function:\Get-FileHash }
-    Write-Output 'PASS: InstallerSafePaths, InstallerRollback, bounded atomic-replace retries, loaded-script elevation integrity, public relative paths, ordinary-user public install/rollback, permission-only elevation, elevated-effect verification, elevated rollback receipts, immutable package selection, immutable rollback selection and bytes, target mutex, original-hash concurrency checks, UnicodeBackupTargetRoundTrips, target scoping, elevation data, first-install recovery, junction guards, foreign-file preservation'
+    Write-Output 'PASS: InstallerSafePaths, InstallerRollback, windowless editor report, bounded atomic-replace retries, loaded-script elevation integrity, public relative paths, ordinary-user public install/rollback, permission-only elevation, elevated-effect verification, elevated rollback receipts, immutable package selection, immutable rollback selection and bytes, target mutex, original-hash concurrency checks, UnicodeBackupTargetRoundTrips, target scoping, elevation data, first-install recovery, junction guards, foreign-file preservation'
 } finally {
     foreach ($link in $script:InstallTestJunctions) { Remove-InstallTestJunction $link }
     $resolved = [IO.Path]::GetFullPath($scratch)

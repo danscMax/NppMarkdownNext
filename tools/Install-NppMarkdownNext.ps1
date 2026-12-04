@@ -155,9 +155,23 @@ function Close-TargetEditors([string]$ExecutablePath, [switch]$ForceClose) {
     if ($editors.Count -and !$ForceClose) {
         if ((Read-Host 'Close the selected Notepad++? Unsaved documents will prompt to save. [y/N]') -notmatch '^(y|yes)$') { throw 'Installation cancelled.' }
     }
-    foreach ($editor in $editors) {
-        $process = Get-Process -Id $editor.ProcessId -ErrorAction SilentlyContinue
-        if ($process) { [void]$process.CloseMainWindow(); $process | Wait-Process -Timeout 60 -ErrorAction SilentlyContinue }
+    # Without a window there is nothing to ask to close (hidden in the tray, another user session, or left running
+    # after an earlier close). Every editor is checked before any is closed, and none is ever killed here.
+    $windowless = 'Notepad++ (process {0}) has no open window: close it from its tray icon, or end it in Task Manager if it is left over from an earlier close; then retry.'
+    $processes = @(foreach ($editor in $editors) { Get-Process -Id $editor.ProcessId -ErrorAction SilentlyContinue })
+    foreach ($process in $processes) { if ($process.MainWindowHandle -eq [IntPtr]::Zero) { throw ($windowless -f $process.Id) } }
+    foreach ($process in $processes) {
+        [void]$process.CloseMainWindow()
+        # Up to a minute for save prompts. A window gone while the process stays (beyond the few seconds a normal
+        # exit takes) means "Close to system tray" hid it instead of closing it.
+        $watch = [Diagnostics.Stopwatch]::StartNew(); $hiddenSince = $null
+        while (!$process.HasExited -and $watch.Elapsed.TotalSeconds -lt 60) {
+            Start-Sleep -Milliseconds 250
+            $process.Refresh()
+            if ($process.HasExited -or $process.MainWindowHandle -ne [IntPtr]::Zero) { $hiddenSince = $null; continue }
+            if ($null -eq $hiddenSince) { $hiddenSince = $watch.Elapsed.TotalSeconds }
+            elseif ($watch.Elapsed.TotalSeconds - $hiddenSince -gt 5) { throw ($windowless -f $process.Id) }
+        }
     }
     if (@(Get-TargetEditors $ExecutablePath).Count) { throw 'Notepad++ did not close. Resolve its save dialog and retry.' }
 }

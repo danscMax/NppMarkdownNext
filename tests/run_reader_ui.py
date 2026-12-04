@@ -26,8 +26,9 @@ with sync_playwright() as playwright:
         tab.wait_for_timeout(300)  # the first render and settings arrive in microtasks after pageLoaded
         try:
             result = tab.evaluate((root / 'tests' / 'reader_ui_test.js').read_text(encoding='utf-8'))
-        except Exception as error:  # a failed expect() throws with the check's description
-            sys.exit('Reader UI suite failed: ' + str(error).splitlines()[0])
+        except Exception as error:  # failed checks are collected; the suite throws at its end or when a step crashes
+            failed = tab.evaluate('window.__uiFailures || []')
+            sys.exit('Reader UI suite failed: ' + str(error).splitlines()[0] + ''.join('\n  - ' + item for item in failed))
     finally:
         browser.close()
 

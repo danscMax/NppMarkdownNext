@@ -108,64 +108,84 @@ if (-not (Test-Path $wv2Header) -or -not (Test-Path $wv2Loader64) -or -not (Test
     }
 }
 $wv2Include = Join-Path $wv2PkgDir "build\native\include"
-
-# 2. Compile and run unit tests
-Write-Host "`n>>> [1/4] Building and running unit tests..." -ForegroundColor Yellow
-$testExe = Join-Path $binDir "test_suite.exe"
-$testSources = @(
-    (Join-Path $scriptDir "tests\test_suite.cpp"),
-    (Join-Path $scriptDir "src\MarkdownParser.cpp"),
-    (Join-Path $scriptDir "src\BiDiEngine.cpp"),
-    (Join-Path $scriptDir "src\SyntaxHighlighter.cpp"),
-    (Join-Path $scriptDir "src\HtmlExporter.cpp")
-    (Join-Path $scriptDir "src\Config.cpp")
-)
-
-& $clang64 -std=c++23 -O2 -I"$scriptDir\include" $testSources -luser32 -o "$testExe"
-if ($LASTEXITCODE -ne 0) {
-    Write-Error "Failed to compile unit tests!"
-    exit $LASTEXITCODE
+# WebView2Viewer.cpp copies the SDK's CORE_WEBVIEW_TARGET_PRODUCT_VERSION (its header needs WRL): keep them equal.
+$sdkTargetVersion = [regex]::Match((Get-Content -Raw -LiteralPath (Join-Path $wv2Include 'WebView2EnvironmentOptions.h')), 'CORE_WEBVIEW_TARGET_PRODUCT_VERSION L"([^"]+)"').Groups[1].Value
+if (!$sdkTargetVersion -or !(Select-String -LiteralPath (Join-Path $scriptDir 'src\WebView2Viewer.cpp') -SimpleMatch "kTargetBrowserVersion = L`"$sdkTargetVersion`"" -Quiet)) {
+    throw "src\WebView2Viewer.cpp kTargetBrowserVersion must equal the WebView2 SDK's $sdkTargetVersion."
 }
 
-Push-Location $scriptDir
-try {
-    & $testExe
+# 2. Compile and run unit tests. They prove a source tree built by one compiler against one SDK, so rebuilding exactly
+# that (the key in bin\tests-passed.txt) skips them; -TestsOnly always runs them. The stamp is removed before a run
+# and written only after every suite passed on a tree that did not change meanwhile.
+$testsStamp = Join-Path $binDir 'tests-passed.txt'
+$compilerIdentity = @(& $clang64 --version)[0]
+$testsKey = '{0}|{1}|{2}' -f (Get-PluginSourceState).treeDigest, $compilerIdentity, $wv2Version
+$testsCurrent = !$TestsOnly -and (Test-Path -LiteralPath $testsStamp) -and ([string](Get-Content -LiteralPath $testsStamp -Raw)).Trim() -eq $testsKey
+if ($testsCurrent) {
+    Write-Host "`n>>> [1/4] Unit tests already passed for these sources and compiler; skipped." -ForegroundColor Yellow
+} else {
+    Remove-Item -LiteralPath $testsStamp -ErrorAction SilentlyContinue
+    Write-Host "`n>>> [1/4] Building and running unit tests..." -ForegroundColor Yellow
+    $testExe = Join-Path $binDir "test_suite.exe"
+    $testSources = @(
+        (Join-Path $scriptDir "tests\test_suite.cpp"),
+        (Join-Path $scriptDir "src\MarkdownParser.cpp"),
+        (Join-Path $scriptDir "src\BiDiEngine.cpp"),
+        (Join-Path $scriptDir "src\SyntaxHighlighter.cpp"),
+        (Join-Path $scriptDir "src\HtmlExporter.cpp")
+        (Join-Path $scriptDir "src\Config.cpp")
+    )
+
+    & $clang64 -std=c++23 -O2 -I"$scriptDir\include" $testSources -luser32 -o "$testExe"
     if ($LASTEXITCODE -ne 0) {
-        Write-Error "Unit tests failed!"
+        Write-Error "Failed to compile unit tests!"
         exit $LASTEXITCODE
     }
-} finally {
-    Pop-Location
+
+    Push-Location $scriptDir
+    try {
+        & $testExe
+        if ($LASTEXITCODE -ne 0) {
+            Write-Error "Unit tests failed!"
+            exit $LASTEXITCODE
+        }
+    } finally {
+        Pop-Location
+    }
+
+    $ioTestExe = Join-Path $binDir 'test_export_io.exe'
+    $ioTestSources = @(
+        (Join-Path $scriptDir 'tests\test_export_io.cpp'),
+        (Join-Path $scriptDir 'src\MarkdownParser.cpp'),
+        (Join-Path $scriptDir 'src\BiDiEngine.cpp'),
+        (Join-Path $scriptDir 'src\HtmlExporter.cpp'),
+        (Join-Path $scriptDir 'src\Config.cpp')
+    )
+    & $clang64 -std=c++23 -O2 -DNPP_READER_TESTING -I"$scriptDir\include" $ioTestSources -luser32 -o "$ioTestExe"
+    if ($LASTEXITCODE -ne 0) { throw 'Could not compile the export I/O tests.' }
+    & $ioTestExe
+    if ($LASTEXITCODE -ne 0) { throw 'Export I/O tests failed.' }
+
+    $lifecycleTestExe = Join-Path $binDir 'test_viewer_lifecycle.exe'
+    $lifecycleSources = @(
+        (Join-Path $scriptDir 'tests\test_viewer_lifecycle.cpp'),
+        (Join-Path $scriptDir 'src\NppMarkdownNext.cpp'),
+        (Join-Path $scriptDir 'src\WebView2Viewer.cpp'),
+        (Join-Path $scriptDir 'src\Config.cpp'),
+        (Join-Path $scriptDir 'src\MarkdownParser.cpp'),
+        (Join-Path $scriptDir 'src\BiDiEngine.cpp'),
+        (Join-Path $scriptDir 'src\SyntaxHighlighter.cpp'),
+        (Join-Path $scriptDir 'src\HtmlExporter.cpp')
+    )
+    & $clang64 -std=c++23 -O2 -DNPP_READER_TESTING -DUNICODE -D_UNICODE -I"$scriptDir\include" -I"$wv2Include" $lifecycleSources -luser32 -lgdi32 -lcomctl32 -lshlwapi -lole32 -luuid -lcomdlg32 -lshell32 -o "$lifecycleTestExe"
+    if ($LASTEXITCODE -ne 0) { throw 'Could not compile the viewer lifecycle tests.' }
+    & $lifecycleTestExe
+    if ($LASTEXITCODE -ne 0) { throw 'Viewer lifecycle tests failed.' }
+    $afterKey = '{0}|{1}|{2}' -f (Get-PluginSourceState).treeDigest, $compilerIdentity, $wv2Version
+    # the DLL must come from the tree the tests passed on
+    if ($afterKey -ne $testsKey) { throw 'Sources changed while the unit tests ran; build again.' }
+    Set-Content -LiteralPath $testsStamp -Value $testsKey -NoNewline
 }
-
-$ioTestExe = Join-Path $binDir 'test_export_io.exe'
-$ioTestSources = @(
-    (Join-Path $scriptDir 'tests\test_export_io.cpp'),
-    (Join-Path $scriptDir 'src\MarkdownParser.cpp'),
-    (Join-Path $scriptDir 'src\BiDiEngine.cpp'),
-    (Join-Path $scriptDir 'src\HtmlExporter.cpp'),
-    (Join-Path $scriptDir 'src\Config.cpp')
-)
-& $clang64 -std=c++23 -O2 -DNPP_READER_TESTING -I"$scriptDir\include" $ioTestSources -luser32 -o "$ioTestExe"
-if ($LASTEXITCODE -ne 0) { throw 'Could not compile the export I/O tests.' }
-& $ioTestExe
-if ($LASTEXITCODE -ne 0) { throw 'Export I/O tests failed.' }
-
-$lifecycleTestExe = Join-Path $binDir 'test_viewer_lifecycle.exe'
-$lifecycleSources = @(
-    (Join-Path $scriptDir 'tests\test_viewer_lifecycle.cpp'),
-    (Join-Path $scriptDir 'src\NppMarkdownNext.cpp'),
-    (Join-Path $scriptDir 'src\WebView2Viewer.cpp'),
-    (Join-Path $scriptDir 'src\Config.cpp'),
-    (Join-Path $scriptDir 'src\MarkdownParser.cpp'),
-    (Join-Path $scriptDir 'src\BiDiEngine.cpp'),
-    (Join-Path $scriptDir 'src\SyntaxHighlighter.cpp'),
-    (Join-Path $scriptDir 'src\HtmlExporter.cpp')
-)
-& $clang64 -std=c++23 -O2 -DNPP_READER_TESTING -DUNICODE -D_UNICODE -I"$scriptDir\include" -I"$wv2Include" $lifecycleSources -luser32 -lgdi32 -lcomctl32 -lshlwapi -lole32 -luuid -lcomdlg32 -lshell32 -o "$lifecycleTestExe"
-if ($LASTEXITCODE -ne 0) { throw 'Could not compile the viewer lifecycle tests.' }
-& $lifecycleTestExe
-if ($LASTEXITCODE -ne 0) { throw 'Viewer lifecycle tests failed.' }
 
 if ($TestsOnly) {
     Write-Host "`n[SUCCESS] Unit tests completed successfully!" -ForegroundColor Green
