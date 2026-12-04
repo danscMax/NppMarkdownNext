@@ -1,4 +1,41 @@
-﻿# Install a verified local package, or restore one of its backups.
+﻿<#
+.SYNOPSIS
+Installs a verified NppMarkdownNext release package into Notepad++, or restores one of its backups.
+
+.DESCRIPTION
+The package (a ZIP made by makerelease.ps1) is checked before anything changes: its manifest, every file hash and
+the DLL architecture against the selected Notepad++. The plugin folder is backed up, the files are replaced
+atomically, and a failed installation rolls back. User settings (INI files) are never replaced.
+
+Running Notepad++ instances of the selected installation are asked to close, as if the user closed them: save
+prompts appear on screen and get up to a minute. The editor is never killed. A Notepad++ without an open window
+(hidden in the tray, or left running after an earlier close) is reported by process id instead, so it can be closed
+from its tray icon or ended in Task Manager. Writing into Program Files asks for elevation (UAC) for that step only.
+
+.PARAMETER PackagePath
+The release ZIP to install, for example Release\NppMarkdownNext-1.6.0-x64.zip.
+
+.PARAMETER RollbackPath
+A backup folder printed by an earlier installation, to restore instead of installing.
+
+.PARAMETER NppDirectory
+The Notepad++ installation to work on (default C:\Program Files\Notepad++); a portable copy works too.
+
+.PARAMETER DryRun
+Validates and shows what would happen, without elevation, closing windows or writing files.
+
+.PARAMETER Force
+Skips the close confirmation; Notepad++ is still closed gracefully and save prompts are still waited for.
+
+.EXAMPLE
+.\tools\Install-NppMarkdownNext.ps1 -PackagePath .\Release\NppMarkdownNext-1.6.0-x64.zip -DryRun
+
+.EXAMPLE
+.\tools\Install-NppMarkdownNext.ps1 -PackagePath .\Release\NppMarkdownNext-1.6.0-x64.zip
+
+.EXAMPLE
+.\tools\Install-NppMarkdownNext.ps1 -RollbackPath 'C:\Program Files\Notepad++\plugins\NppMarkdownNext\.backups\<id>'
+#>
 [CmdletBinding(DefaultParameterSetName='Install')]
 param(
     [Parameter(Mandatory,ParameterSetName='Install')][string]$PackagePath,
