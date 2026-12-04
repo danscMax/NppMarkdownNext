@@ -31,8 +31,8 @@ inline void NppLog(const char* fmt, ...) {
     SYSTEMTIME st;
     GetLocalTime(&st);
     char line[1200];
-    int n = snprintf(line, sizeof(line), "[%02u:%02u:%02u.%03u] %s\r\n",
-                     st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, buf);
+    int n = snprintf(line, sizeof(line), "[%04u-%02u-%02u %02u:%02u:%02u.%03u] %s\r\n",
+                     st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond, st.wMilliseconds, buf);
     if (n <= 0) return;
 
     HANDLE h = CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ, nullptr,

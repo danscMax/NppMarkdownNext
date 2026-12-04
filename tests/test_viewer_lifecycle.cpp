@@ -442,7 +442,7 @@ struct ReaderLifecycleTestPeer {
         host.OnDocModified();
         fixture.Tick();
         assert(fixture.Count(L"\"type\":\"render\"") == 1 && fixture.Count(L"Edited notes") == 1);
-        assert(fixture.Count(L"\"docBase\":\"https://npp-reader-document.local/\"") == 0); // no webview in the test: no mapping
+        assert(fixture.Count(L"\"docBase\":\"https://npp-reader-document.local/") == 0); // no webview: no picture handler, no docBase
 
         // Reading width presets come from one list: 0 (the whole pane) is a valid choice, other values are not
         host.OnSettingsMessage(L"readingWidth:0");
@@ -551,16 +551,23 @@ struct ReaderLifecycleTestPeer {
         Fixture fixture;
         auto& host = fixture.host;
         int starts = 0;
+        ULONGLONG tick = 1000;
+        host.m_testClock = [&] { return tick; };
         host.m_testInitializeViewer = [&] { ++starts; return true; };
         host.SetPanelVisible(true);
         fixture.Ready();
         SendMessage(host.m_hPanel, WM_TIMER, IDT_VIEWER_SLEEP, 0); // a stray tick while shown changes nothing
         assert(!host.m_viewerAsleep && host.m_webViewViewer.IsInitialized());
         host.SetPanelVisible(false);
-        assert(!host.m_viewerAsleep);
+        assert(!host.m_viewerAsleep && host.m_sleepTimerArmed);
+        host.SetPanelVisible(false); // auto-show hiding it again keeps the one countdown
+        assert(host.m_sleepTimerArmed);
         const auto generation = host.m_viewerGeneration;
+        SendMessage(host.m_hPanel, WM_TIMER, IDT_VIEWER_SLEEP, 0); // a tick long before the end: an earlier countdown's
+        assert(!host.m_viewerAsleep && host.m_sleepTimerArmed);
+        tick += VIEWER_SLEEP_DELAY_MS;
         SendMessage(host.m_hPanel, WM_TIMER, IDT_VIEWER_SLEEP, 0);
-        assert(host.m_viewerAsleep && !host.m_webViewViewer.IsInitialized() && host.m_viewerGeneration == generation + 1);
+        assert(host.m_viewerAsleep && !host.m_sleepTimerArmed && !host.m_webViewViewer.IsInitialized() && host.m_viewerGeneration == generation + 1);
         SendMessage(host.m_hPanel, WM_TIMER, IDT_VIEWER_SLEEP, 0);
         assert(host.m_viewerAsleep && starts == 0);
         host.SetPanelVisible(true);

@@ -3,6 +3,7 @@
 #include <string>
 #include <vector>
 #include <unordered_map>
+#include <unordered_set>
 #include "PluginInterface.h"
 #include "Docking.h"
 #include "Config.h"
@@ -121,6 +122,7 @@ private:
     std::wstring m_pendingAnchorPath, m_pendingAnchor; // a section link's target, scrolled to after its first render
     std::wstring m_documentStatePath; // NppMarkdownNext.documents.ini: per-document reader state
     std::unordered_map<std::wstring, std::wstring> m_documentStateCache; // "section/key" -> value; survives a failed write
+    std::unordered_set<std::wstring> m_documentStateUnwritten;            // keys whose last write failed
     WebView2Viewer m_webViewViewer;
     MarkdownDocument m_currentDoc;
 
@@ -142,6 +144,9 @@ private:
     bool m_forceRenderPending = false;
     bool m_recoveryQueued = false;
     bool m_viewerAsleep = false; // WebView2 closed after the panel stayed hidden; showing it creates a new one
+    bool m_sleepTimerArmed = false; // the countdown runs from the first hide; later hides do not restart it
+    ULONGLONG m_sleepDeadline = 0;  // when it ends: a tick queued by an earlier countdown is told apart by it
+    ULONGLONG Now() const;
     bool m_hasRecoveryAttempt = false;
     ULONGLONG m_lastRecoveryTick = 0;
     UINT_PTR m_viewerGeneration = 0;

@@ -134,6 +134,7 @@ void NppMarkdownNext::Init(HINSTANCE hInst, NppData nppData) {
     m_hInst = hInst;
     m_nppData = nppData;
     m_shuttingDown = false;
+    NppLog("Init: Notepad++ process %lu", static_cast<unsigned long>(GetCurrentProcessId()));
 
     wchar_t configDir[MAX_PATH] = { 0 };
     if (m_nppData._nppHandle) {
@@ -184,9 +185,12 @@ void NppMarkdownNext::EnsurePanelRegistered() {
     CreatePanelWindow();
 }
 
+// Logged from start to end: a Notepad++ that stays running without a window after closing shows whether it
+// stopped inside the plugin's shutdown ("Cleanup: start" without "Cleanup: done") or elsewhere.
 void NppMarkdownNext::Cleanup() {
     if (m_shuttingDown) return;
     m_shuttingDown = true;
+    NppLog("Cleanup: start (process %lu)", static_cast<unsigned long>(GetCurrentProcessId()));
     m_isNppReady = false;
     m_recoveryQueued = false;
     m_forceRenderPending = false;
@@ -197,6 +201,7 @@ void NppMarkdownNext::Cleanup() {
     m_pendingExportWarnings.clear();
     ++m_viewerGeneration;
     if (m_hPanel) { KillTimer(m_hPanel, IDT_RENDER_DEBOUNCE); KillTimer(m_hPanel, IDT_VIEWER_LOADING); KillTimer(m_hPanel, IDT_VIEWER_SLEEP); }
+    m_sleepTimerArmed = false;
     RemoveHostSubclasses();
     m_overlayActive = false;
     m_suppressDockNotification = false;
@@ -220,6 +225,16 @@ void NppMarkdownNext::Cleanup() {
     if (m_statusFont) { DeleteObject(m_statusFont); m_statusFont = nullptr; m_statusFontDpi = 0; }
     m_isPanelRegistered = false;
     m_isPanelVisible = false;
+    // states the file refused earlier get one more try (write access may be back); keys are "section/document"
+    for (const std::wstring& key : m_documentStateUnwritten) {
+        const size_t slash = key.find(L'/');
+        const auto cached = m_documentStateCache.find(key);
+        if (slash == std::wstring::npos || cached == m_documentStateCache.end() || m_documentStatePath.empty()) continue;
+        if (!WritePrivateProfileStringW(key.substr(0, slash).c_str(), key.substr(slash + 1).c_str(),
+                                        cached->second.empty() ? nullptr : cached->second.c_str(), m_documentStatePath.c_str()))
+            NppLog("Cleanup: a document state was not saved, error=%lu", GetLastError());
+    }
+    NppLog("Cleanup: done (process %lu)", static_cast<unsigned long>(GetCurrentProcessId()));
 }
 
 bool NppMarkdownNext::CreatePanelWindow() {
@@ -745,15 +760,26 @@ void NppMarkdownNext::UpdateHostLayout() {
 
 // A hidden panel's WebView2 holds ~100 MB: hidden, it drops to low memory at once (WebView2Viewer::SetVisible) and
 // is closed after VIEWER_SLEEP_DELAY_MS; shown again, a closed one is created anew and gets the document, its
-// widths, table layouts and reading place from the host, as after a crash. Session-only reader state is lost.
+// widths, table layouts and reading place from the host, as after a crash. Session-only reader state is lost:
+// row filters, scroll offsets, and the widths and layouts of untitled tabs (the host keeps state only for files).
+// A viewer that never became ready is closed too, so showing the panel starts it afresh.
 void NppMarkdownNext::UpdateViewerSleep() {
     if (m_shuttingDown || !m_hPanel) return;
     if (m_isPanelVisible) {
-        KillTimer(m_hPanel, IDT_VIEWER_SLEEP);
+        if (std::exchange(m_sleepTimerArmed, false)) KillTimer(m_hPanel, IDT_VIEWER_SLEEP);
         if (std::exchange(m_viewerAsleep, false)) InitializeViewer();
-    } else if (!m_viewerAsleep && m_webViewViewer.IsInitialized()) {
-        SetTimer(m_hPanel, IDT_VIEWER_SLEEP, VIEWER_SLEEP_DELAY_MS, nullptr);
+    } else if (!m_viewerAsleep && !m_sleepTimerArmed) {
+        // auto-show hides the panel again on every empty untitled tab: that must not restart the countdown
+        m_sleepTimerArmed = SetTimer(m_hPanel, IDT_VIEWER_SLEEP, VIEWER_SLEEP_DELAY_MS, nullptr) != 0;
+        m_sleepDeadline = Now() + VIEWER_SLEEP_DELAY_MS;
     }
+}
+
+ULONGLONG NppMarkdownNext::Now() const {
+#ifdef NPP_READER_TESTING
+    if (m_testClock) return m_testClock();
+#endif
+    return GetTickCount64();
 }
 
 void NppMarkdownNext::SetPanelVisible(bool visible) {
@@ -1223,12 +1249,16 @@ void NppMarkdownNext::StoreDocumentState(DocumentState kind, const std::wstring&
     // Skip only a value this session already stored: after a restart the cache is empty, and a reset (empty value)
     // must still remove the entry the file holds.
     const std::wstring key = std::wstring(Spec(kind).section) + L"/" + DocumentKey(path);
-    if (auto cached = m_documentStateCache.find(key); cached != m_documentStateCache.end() && cached->second == value) return;
+    if (auto cached = m_documentStateCache.find(key);
+        cached != m_documentStateCache.end() && cached->second == value && !m_documentStateUnwritten.contains(key)) return;
     m_documentStateCache[key] = value;
     if (m_documentStatePath.empty()) return;
-    if (!WritePrivateProfileStringW(Spec(kind).section, DocumentKey(path).c_str(), value.empty() ? nullptr : value.c_str(), m_documentStatePath.c_str())) {
+    if (WritePrivateProfileStringW(Spec(kind).section, DocumentKey(path).c_str(), value.empty() ? nullptr : value.c_str(), m_documentStatePath.c_str())) {
+        m_documentStateUnwritten.erase(key);
+    } else {
         const DWORD error = GetLastError();
-        NppLog("StoreDocumentState: write failed error=%lu", error);
+        // the same value later (write access back) and the shutdown write it again; logged once per entry
+        if (m_documentStateUnwritten.insert(key).second) NppLog("StoreDocumentState: write failed error=%lu", error);
         if (!m_documentStateWarningReported && m_webViewViewer.IsPageReady()) {
             m_webViewViewer.ReportOperationResult(L"saveSettings", {OperationStatus::Failed, error, Tr("save.stateFailed")});
             m_documentStateWarningReported = true;
@@ -1556,7 +1586,15 @@ LRESULT CALLBACK NppMarkdownNext::PanelWndProc(HWND hwnd, UINT msg, WPARAM wPara
                 return 0;
             }
             if (wParam == IDT_VIEWER_SLEEP) {
+                // a tick of a cancelled countdown is dropped; one that came early (queued by an earlier countdown that
+                // was shown and hidden again meanwhile) waits out the rest of this one
+                if (!self->m_sleepTimerArmed) { KillTimer(hwnd, IDT_VIEWER_SLEEP); return 0; }
+                if (const ULONGLONG now = self->Now(); now < self->m_sleepDeadline) {
+                    SetTimer(hwnd, IDT_VIEWER_SLEEP, static_cast<UINT>((std::min<ULONGLONG>)(self->m_sleepDeadline - now, VIEWER_SLEEP_DELAY_MS)), nullptr);
+                    return 0;
+                }
                 KillTimer(hwnd, IDT_VIEWER_SLEEP);
+                self->m_sleepTimerArmed = false;
                 if (self->m_shuttingDown || self->m_isPanelVisible || self->m_viewerAsleep) return 0;
                 if (self->m_exportInProgress) { self->UpdateViewerSleep(); return 0; } // an export needs the page
                 NppLog("Panel hidden for %u min: closing WebView2", static_cast<unsigned>(VIEWER_SLEEP_DELAY_MS / 60000));
