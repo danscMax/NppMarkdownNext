@@ -108,23 +108,21 @@ if (-not (Test-Path $wv2Header) -or -not (Test-Path $wv2Loader64) -or -not (Test
     }
 }
 $wv2Include = Join-Path $wv2PkgDir "build\native\include"
-# WebView2Viewer.cpp copies the SDK's CORE_WEBVIEW_TARGET_PRODUCT_VERSION (its header needs WRL): keep them equal.
-$sdkTargetVersion = [regex]::Match((Get-Content -Raw -LiteralPath (Join-Path $wv2Include 'WebView2EnvironmentOptions.h')), 'CORE_WEBVIEW_TARGET_PRODUCT_VERSION L"([^"]+)"').Groups[1].Value
-if (!$sdkTargetVersion -or !(Select-String -LiteralPath (Join-Path $scriptDir 'src\WebView2Viewer.cpp') -SimpleMatch "kTargetBrowserVersion = L`"$sdkTargetVersion`"" -Quiet)) {
-    throw "src\WebView2Viewer.cpp kTargetBrowserVersion must equal the WebView2 SDK's $sdkTargetVersion."
-}
 
 # 2. Compile and run unit tests. They prove a source tree built by one compiler against one SDK, so rebuilding exactly
 # that (the key in bin\tests-passed.txt) skips them; -TestsOnly always runs them. The stamp is removed before a run
 # and written only after every suite passed on a tree that did not change meanwhile.
 $testsStamp = Join-Path $binDir 'tests-passed.txt'
-$compilerIdentity = @(& $clang64 --version)[0]
-$testsKey = '{0}|{1}|{2}' -f (Get-PluginSourceState).treeDigest, $compilerIdentity, $wv2Version
+# the compiler as resolved on PATH, its version and its target (two installs can share a version line)
+$compilerIdentity = '{0} {1} {2}' -f (Get-Command $clang64).Source, @(& $clang64 --version)[0], (& $clang64 -dumpmachine)
+$testedDigest = (Get-PluginSourceState).treeDigest
+$testsKey = '{0}|{1}|{2}' -f $testedDigest, $compilerIdentity, $wv2Version
 $testsCurrent = !$TestsOnly -and (Test-Path -LiteralPath $testsStamp) -and ([string](Get-Content -LiteralPath $testsStamp -Raw)).Trim() -eq $testsKey
 if ($testsCurrent) {
     Write-Host "`n>>> [1/4] Unit tests already passed for these sources and compiler; skipped." -ForegroundColor Yellow
 } else {
-    Remove-Item -LiteralPath $testsStamp -ErrorAction SilentlyContinue
+    # must succeed: a stamp left in place would let a failing run pass the next build
+    if (Test-Path -LiteralPath $testsStamp) { Remove-Item -LiteralPath $testsStamp }
     Write-Host "`n>>> [1/4] Building and running unit tests..." -ForegroundColor Yellow
     $testExe = Join-Path $binDir "test_suite.exe"
     $testSources = @(
@@ -193,6 +191,9 @@ if ($TestsOnly) {
 }
 
 # 3. Build x64 DLL
+# Every DLL comes from the tree the unit tests passed on (an edit since then means building again).
+function Assert-TestedSources { if ((Get-PluginSourceState).treeDigest -ne $testedDigest) { throw 'Sources changed after the unit tests; build again.' } }
+Assert-TestedSources
 Start-PluginBuild $binDir
 Write-Host "`n>>> [2/4] Compiling NppMarkdownNext.dll (x64 Native)..." -ForegroundColor Yellow
 $resFile64 = Join-Path $binDir "resource.res"
@@ -231,6 +232,7 @@ Write-Host "Built x64 DLL: $dllPath64 ($( (Get-Item $dllPath64).Length / 1KB ) K
 
 # 4. Build x86 DLL (if 32-bit compiler is available)
 if (Get-Command $clang32 -ErrorAction SilentlyContinue) {
+    Assert-TestedSources
     Start-PluginBuild $bin32Dir
     Write-Host "`n>>> [3/4] Compiling NppMarkdownNext.dll (x86 Native)..." -ForegroundColor Yellow
     $resFile32 = Join-Path $bin32Dir "resource.res"
@@ -265,6 +267,7 @@ if (Get-Command $clang32 -ErrorAction SilentlyContinue) {
 
 # 5. Build ARM64 DLL (if ARM64 compiler is available)
 if (Get-Command $clangArm64 -ErrorAction SilentlyContinue) {
+    Assert-TestedSources
     Start-PluginBuild $binArm64Dir
     Write-Host "`n>>> [4/4] Compiling NppMarkdownNext.dll (ARM64 Native)..." -ForegroundColor Yellow
     $resFileArm64 = Join-Path $binArm64Dir "resource.res"

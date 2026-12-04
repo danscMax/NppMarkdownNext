@@ -46,6 +46,18 @@ public static class NppSmokeApi {
     [DllImport("kernel32.dll", SetLastError=true)] private static extern bool WriteProcessMemory(IntPtr process, IntPtr address, byte[] data, UIntPtr size, out UIntPtr written);
     [DllImport("kernel32.dll", SetLastError=true)] private static extern bool ReadProcessMemory(IntPtr process, IntPtr address, byte[] data, UIntPtr size, out UIntPtr read);
     [DllImport("kernel32.dll")] private static extern bool CloseHandle(IntPtr handle);
+    [DllImport("advapi32.dll", SetLastError=true)] private static extern bool OpenProcessToken(IntPtr process, uint access, out IntPtr token);
+    [DllImport("advapi32.dll", SetLastError=true)] private static extern bool GetTokenInformation(IntPtr token, int infoClass, out int info, int length, out int returned);
+    // TokenElevation of a process; an unreadable token counts as elevated
+    public static bool IsElevated(uint process) {
+        IntPtr handle = OpenProcess(0x1000, false, process), token;
+        if (handle == IntPtr.Zero) return true;
+        try {
+            if (!OpenProcessToken(handle, 0x0008, out token)) return true;
+            try { int elevated, returned; return !GetTokenInformation(token, 20, out elevated, 4, out returned) || elevated != 0; }
+            finally { CloseHandle(token); }
+        } finally { CloseHandle(handle); }
+    }
     public static string ClassName(IntPtr window) { var text = new StringBuilder(256); GetClassNameW(window,text,text.Capacity); return text.ToString(); }
     public static IntPtr FindMain(uint process) {
         IntPtr found=IntPtr.Zero;
@@ -156,7 +168,9 @@ foreach ($name in @('NppMarkdownNext.dll','WebView2Loader.dll')) {
     }
 }
 $ini = Join-Path $config 'NppMarkdownNext.ini'
-$udf = Join-Path $runRoot 'webview-cache'
+# next to the run, not inside it: the run folder is the document folder the reader maps for relative images, and
+# WebView2 refuses to map a folder that holds its own profile
+$udf = $runRoot + '-webview-cache'
 [IO.File]::WriteAllText($ini, @'
 [Settings]
 IsPanelVisible=0
@@ -185,6 +199,13 @@ $document = [string]::Join($nl,@("# $marker",'',"**Bold** and *italic* with $inl
 New-Item -ItemType Directory -Path (Join-Path $runRoot 'img') -Force | Out-Null
 [IO.File]::WriteAllBytes((Join-Path $runRoot 'img\dot.png'), [Convert]::FromBase64String('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='))
 [IO.File]::WriteAllText($initial,$document,[Text.UTF8Encoding]::new($false))
+# A second document in another folder with its own picture: the reader must serve pictures of whichever folder the
+# shown document is in, not only of the one it first showed.
+$otherMarker = $marker + '_OTHER_FOLDER'
+$other = Join-Path $runRoot 'other folder\second.md'
+New-Item -ItemType Directory -Path (Join-Path $runRoot 'other folder\pic') -Force | Out-Null
+[IO.File]::WriteAllBytes((Join-Path $runRoot 'other folder\pic\dot.png'), [Convert]::FromBase64String('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=='))
+[IO.File]::WriteAllText($other,"# $otherMarker$nl$nl![dot](pic/dot.png)$nl",[Text.UTF8Encoding]::new($false))
 [IO.File]::WriteAllText($plain,$document.Replace($marker,$marker + '_SAVEAS'),[Text.UTF8Encoding]::new($false))
 $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,0)
 $listener.Start()
@@ -305,16 +326,60 @@ function Assert-Restored($State,[string]$Name) {
         !$State.sync -and $State.bidi -and $State.autoShow -and !$State.outline) ($Name + 'Settings') 'Gold, 115%, sync off, BiDi/auto-show on, outline off.'
 }
 
+# WebView2 honours the WEBVIEW2_* overrides (the isolated folder, the CDP port) only in a process that is not
+# elevated: a security rule. From an elevated terminal Notepad++ is therefore started at medium integrity through a
+# one-shot scheduled task (run level LIMITED) and found by its executable path.
+function Start-OwnedNpp([string[]]$Arguments, [hashtable]$Environment) {
+    $elevated = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    if (!$elevated) {
+        $start = [Diagnostics.ProcessStartInfo]::new()
+        $start.FileName = $portableExe
+        $start.WorkingDirectory = $portable
+        $start.UseShellExecute = $false
+        $start.WindowStyle = if ($Show) { [Diagnostics.ProcessWindowStyle]::Normal } else { [Diagnostics.ProcessWindowStyle]::Hidden }
+        foreach ($argument in $Arguments) { $start.ArgumentList.Add($argument) }
+        foreach ($name in $Environment.Keys) { $start.EnvironmentVariables[$name] = $Environment[$name] }
+        return [Diagnostics.Process]::Start($start)
+    }
+    # tasks left by an interrupted earlier run would start that run's Notepad++ at 23:59
+    foreach ($line in @(& schtasks.exe /Query /FO CSV /NH 2>$null)) {
+        $name = ($line -split '","')[0].Trim('"')
+        if ($name -like '\NppMarkdownNextSmoke-*') { & schtasks.exe /Delete /TN $name /F | Out-Null }
+    }
+    # UTF-8 with code page 65001, so non-ASCII checkout paths survive; % in a path is doubled for cmd
+    $launcher = Join-Path $runRoot 'launch-unelevated.cmd'
+    $quote = { param($text) '"' + $text.Replace('%', '%%') + '"' }
+    $lines = @('@echo off', 'chcp 65001 >nul') + @($Environment.Keys | ForEach-Object { 'set {0}' -f (& $quote ($_ + '=' + $Environment[$_])) }) +
+        ('start "" {0} /D {1} {2} {3}' -f $(if ($Show) { '' } else { '/MIN' }), (& $quote $portable), (& $quote $portableExe), (($Arguments | ForEach-Object { & $quote $_ }) -join ' '))
+    [IO.File]::WriteAllLines($launcher, [string[]]$lines, [Text.UTF8Encoding]::new($false))
+    $task = 'NppMarkdownNextSmoke-' + [Guid]::NewGuid().ToString('N')
+    & schtasks.exe /Create /TN $task /SC ONCE /ST 23:59 /RL LIMITED /IT /F /TR ('"' + $launcher + '"') | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'Cannot create the medium-integrity launch task.' }
+    try {
+        & schtasks.exe /Run /TN $task | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'Cannot run the medium-integrity launch task.' }
+        $watch = [Diagnostics.Stopwatch]::StartNew()
+        while ($watch.Elapsed.TotalSeconds -lt 20) {
+            $record = Get-CimInstance Win32_Process -Filter "Name='notepad++.exe'" | Where-Object { [string]::Equals($_.ExecutablePath, $portableExe, [StringComparison]::OrdinalIgnoreCase) } | Select-Object -First 1
+            if ($record) {
+                # without UAC filtering (UAC off, built-in Administrator) LIMITED still gives a full token
+                if ([NppSmokeApi]::IsElevated([uint32]$record.ProcessId)) {
+                    Stop-Process -Id $record.ProcessId -Force
+                    throw 'Notepad++ could not be started without elevation (UAC off?): run the smoke test from a non-elevated terminal.'
+                }
+                return Get-Process -Id $record.ProcessId
+            }
+            Start-Sleep -Milliseconds 200
+        }
+        throw 'The medium-integrity Notepad++ did not start.'
+    } finally { & schtasks.exe /Delete /TN $task /F | Out-Null }
+}
+
 try {
-    $start = [Diagnostics.ProcessStartInfo]::new()
-    $start.FileName = $portableExe
-    $start.WorkingDirectory = $portable
-    $start.UseShellExecute = $false
-    $start.WindowStyle = if ($Show) { [Diagnostics.ProcessWindowStyle]::Normal } else { [Diagnostics.ProcessWindowStyle]::Hidden }
-    foreach ($argument in @('-multiInst','-nosession',('-settingsDir=' + $settingsRoot),$initial)) { $start.ArgumentList.Add($argument) }
-    $start.EnvironmentVariables['WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS'] = "--remote-debugging-port=$port --remote-debugging-address=127.0.0.1"
-    $start.EnvironmentVariables['WEBVIEW2_USER_DATA_FOLDER'] = $udf
-    $app = [Diagnostics.Process]::Start($start)
+    $app = Start-OwnedNpp @('-multiInst','-nosession',('-settingsDir=' + $settingsRoot),$initial) @{
+        WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--remote-debugging-port=$port --remote-debugging-address=127.0.0.1"
+        WEBVIEW2_USER_DATA_FOLDER = $udf
+    }
     $nppPid = $app.Id
     $report.processId = $nppPid
     Assert-OwnedNpp | Out-Null
@@ -343,12 +408,21 @@ try {
     $report.states.initial = $state
 
     # Reader tools in the real WebView2: the document-relative image, then Edge's own find bar.
-    $image = Invoke-Probe 'evaluate' '(async()=>{const img=document.querySelector("#content img");if(!img)return "missing";if(!img.complete||!img.naturalWidth)await new Promise(r=>{img.addEventListener("load",r);img.addEventListener("error",r);setTimeout(r,5000);});return img.src+"|"+img.naturalWidth;})()'
-    Assert-Check ($image.value -eq 'https://npp-reader-document.local/img/dot.png|1') 'DocumentRelativeImage' ([string]$image.value)
+    $imageProbe = '(async()=>{const img=document.querySelector("#content img");if(!img)return "missing";if(!img.complete||!img.naturalWidth)await new Promise(r=>{img.addEventListener("load",r);img.addEventListener("error",r);setTimeout(r,5000);});return img.src+"|"+img.naturalWidth;})()'
+    $image = Invoke-Probe 'evaluate' $imageProbe
+    Assert-Check ($image.value -like 'https://npp-reader-document.local/*/img/dot.png|1') 'DocumentRelativeImage' ([string]$image.value)
     Invoke-Probe 'evaluate' 'window.chrome.webview.postMessage("find:Reading")' | Out-Null
     Start-Sleep -Milliseconds 800
     $toast = Invoke-Probe 'evaluate' 'document.getElementById("toast-msg").textContent'
     Assert-Check (!([string]$toast.value).Contains('newer')) 'NativeFindBarStarts' ([string]$toast.value)
+
+    # A document from another folder shows its own pictures, then the first document comes back.
+    Assert-Check ([NppSmokeApi]::PathCommand($nppPid,$main,2101,0,$other) -ne 0) 'OpenOtherFolderDocument'
+    $state = Wait-State {param($s) $s.state -eq 'ready' -and $s.text.Contains($otherMarker)} 'OtherFolderRender'
+    $image = Invoke-Probe 'evaluate' $imageProbe
+    Assert-Check ($image.value -like 'https://npp-reader-document.local/*/pic/dot.png|1') 'OtherFolderImage' ([string]$image.value)
+    Assert-Check ([NppSmokeApi]::PathCommand($nppPid,$main,2101,0,$initial) -ne 0) 'BackToFirstDocument'
+    $state = Wait-State {param($s) $s.state -eq 'ready' -and $s.text.Contains($marker) -and !$s.text.Contains($otherMarker)} 'FirstDocumentAgain'
 
     # Language: the reader asks for Russian; the host saves it, renames its Plugins menu and re-renders the document.
     Invoke-Probe 'evaluate' 'window.chrome.webview.postMessage("readerLanguage:ru")' | Out-Null

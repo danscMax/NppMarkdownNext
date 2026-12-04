@@ -162,16 +162,11 @@ function Close-TargetEditors([string]$ExecutablePath, [switch]$ForceClose) {
     foreach ($process in $processes) { if ($process.MainWindowHandle -eq [IntPtr]::Zero) { throw ($windowless -f $process.Id) } }
     foreach ($process in $processes) {
         [void]$process.CloseMainWindow()
-        # Up to a minute for save prompts. A window gone while the process stays (beyond the few seconds a normal
-        # exit takes) means "Close to system tray" hid it instead of closing it.
-        $watch = [Diagnostics.Stopwatch]::StartNew(); $hiddenSince = $null
-        while (!$process.HasExited -and $watch.Elapsed.TotalSeconds -lt 60) {
-            Start-Sleep -Milliseconds 250
-            $process.Refresh()
-            if ($process.HasExited -or $process.MainWindowHandle -ne [IntPtr]::Zero) { $hiddenSince = $null; continue }
-            if ($null -eq $hiddenSince) { $hiddenSince = $watch.Elapsed.TotalSeconds }
-            elseif ($watch.Elapsed.TotalSeconds - $hiddenSince -gt 5) { throw ($windowless -f $process.Id) }
-        }
+        # Up to a minute for save prompts and a slow shutdown (the window goes before the process ends). Still running
+        # without a window after that: "Close to system tray" hid it instead of closing it.
+        [void]$process.WaitForExit(60000)
+        $process.Refresh()
+        if (!$process.HasExited -and $process.MainWindowHandle -eq [IntPtr]::Zero) { throw ($windowless -f $process.Id) }
     }
     if (@(Get-TargetEditors $ExecutablePath).Count) { throw 'Notepad++ did not close. Resolve its save dialog and retry.' }
 }

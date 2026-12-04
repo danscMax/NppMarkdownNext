@@ -146,6 +146,7 @@ try {
             $scriptDir = $fixtureRoot; $bin32Dir = $failedOutput; $binArm64Dir = $failedOutput
             $clang32 = $failedCompiler; $clangArm64 = $failedCompiler; $libs = @(); $wv2Include = $fixtureRoot
             function Invoke-ResourceCompile { }
+            function Assert-TestedSources { }
             try { & ([scriptblock]::Create($branch[0].Extent.Text)) } catch { $_.Exception.Message }
         }
         Assert-PackageTest ($message -match "Failed to compile $architecture NppMarkdownNext.dll \(exit 41\)") "Package_AttemptedCompilerFailureFailsBuild $architecture"

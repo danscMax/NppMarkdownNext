@@ -16,19 +16,31 @@ function Get-PluginSourceState {
     $scope = @('src','include','res','tools','themes','tests','build.ps1','makerelease.ps1','License.txt','README.md','THIRD_PARTY_NOTICES.md')
     $paths = @(& git -c core.quotepath=false -C $script:PluginRoot ls-files -co --exclude-standard -- @scope)
     if ($LASTEXITCODE -ne 0) { throw 'Cannot enumerate the build inputs.' }
+    # A tracked file deleted in the working copy is no input any more (git status marks the tree dirty); any other
+    # path that cannot be found (a name the console code page garbled) stops the build instead of leaving the digest.
+    $deleted = [Collections.Generic.HashSet[string]]::new([string[]]@(& git -c core.quotepath=false -C $script:PluginRoot ls-files -d -- @scope), [StringComparer]::Ordinal)
+    if ($LASTEXITCODE -ne 0) { throw 'Cannot enumerate the build inputs.' }
     $unique = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
-    # a tracked file deleted in the working copy is simply not an input any more (git status marks the tree dirty)
-    foreach ($path in $paths) { if (Test-Path -LiteralPath (Join-Path $script:PluginRoot $path) -PathType Leaf) { [void]$unique.Add($path.Replace('\','/')) } }
+    foreach ($path in $paths) {
+        if ($deleted.Contains($path)) { continue }
+        if (!(Test-Path -LiteralPath (Join-Path $script:PluginRoot $path) -PathType Leaf)) { throw "Cannot read the build input $path." }
+        [void]$unique.Add($path.Replace('\','/'))
+    }
     $sorted = [string[]]@($unique)
     [Array]::Sort($sorted, [StringComparer]::Ordinal)
     # Each file as git stores it: hash-object applies .gitattributes (text=auto), so a working copy that only
     # switched between CRLF and LF (git stash pop, a checkout) keeps its digest and needs no rebuild. Paths go as
-    # arguments, in batches under the command-line limit: piped to stdin, Windows PowerShell may prefix a BOM.
+    # arguments, in batches well under the 32767-character command line: piped to stdin, Windows PowerShell may
+    # prefix a BOM.
     $hashes = [Collections.Generic.List[string]]::new()
-    for ($first = 0; $first -lt $sorted.Count; $first += 200) {
-        $batch = $sorted[$first..([Math]::Min($first + 199, $sorted.Count - 1))]
-        $hashes.AddRange([string[]]@(& git -C $script:PluginRoot hash-object -- @batch))
-        if ($LASTEXITCODE -ne 0) { throw 'Cannot hash the build inputs.' }
+    $batch = [Collections.Generic.List[string]]::new(); $length = 0
+    foreach ($path in @($sorted) + @($null)) {
+        if ($batch.Count -and ($null -eq $path -or $length + $path.Length + 3 -gt 16000)) {
+            $hashes.AddRange([string[]]@(& git -C $script:PluginRoot hash-object -- @batch))
+            if ($LASTEXITCODE -ne 0) { throw 'Cannot hash the build inputs.' }
+            $batch.Clear(); $length = 0
+        }
+        if ($null -ne $path) { $batch.Add($path); $length += $path.Length + 3 }
     }
     if ($hashes.Count -ne $sorted.Count) { throw 'Cannot hash the build inputs.' }
     $record = [Text.StringBuilder]::new()
@@ -121,7 +133,7 @@ function Assert-PluginArchive([string]$ArchivePath) {
 # The build's provenance must name this architecture and the current sources; returns it.
 function Assert-PluginBuildCurrent([string]$Architecture, [string]$BinaryDirectory) {
     $infoPath = Join-Path $BinaryDirectory 'build-info.json'
-    $info = if (Test-Path -LiteralPath $infoPath -PathType Leaf) { Get-Content -LiteralPath $infoPath -Raw | ConvertFrom-Json }
+    $info = if (Test-Path -LiteralPath $infoPath -PathType Leaf) { try { Get-Content -LiteralPath $infoPath -Raw | ConvertFrom-Json } catch { $null } }
     $state = Get-PluginSourceState
     if (!$info -or $info.architecture -ne $Architecture -or $info.source.commit -ne $state.commit -or
         $info.source.treeDigest -ne $state.treeDigest) {
